@@ -156,6 +156,50 @@ fn image_ext(data: &[u8]) -> &'static str {
     }
 }
 
+fn audio_ext(data: &[u8]) -> &'static str {
+    if ((data.starts_with(b"RIFF") || data.starts_with(b"RF64") || data.starts_with(b"BW64"))
+        && data.get(8..12) == Some(b"WAVE"))
+        || (data.get(..16) == Some(b"riff\x2e\x91\xcf\x11\xa5\xd6\x28\xdb\x04\xc1\x00\x00")
+            && data.get(24..40) == Some(b"wave\xf3\xac\xd3\x11\x8c\xd1\x00\xc0\x4f\x8e\xdb\x8a"))
+    {
+        "wav"
+    } else if data.starts_with(b"FORM") && matches!(data.get(8..12), Some(b"AIFF") | Some(b"AIFC"))
+    {
+        "aiff"
+    } else if data.starts_with(b"fLaC") {
+        "flac"
+    } else if data.starts_with(b"OggS") {
+        "ogg"
+    } else if data.starts_with(b"caff") {
+        "caf"
+    } else if data.starts_with(b"MThd") {
+        "mid"
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"RMID") {
+        "rmi"
+    } else if data.get(4..8) == Some(b"ftyp")
+        && matches!(
+            data.get(8..12),
+            Some(b"M4A ") | Some(b"M4B ") | Some(b"M4P ")
+        )
+    {
+        "m4a"
+    } else if data.len() >= 7 && data[0] == 0xff && data[1] & 0xf6 == 0xf0 {
+        "aac"
+    } else if data.starts_with(b"ID3") {
+        "mp3"
+    } else if data.len() >= 4 && data[0] == 0xff && data[1] & 0xe0 == 0xe0 {
+        match (data[1] >> 1) & 3 {
+            1 => "mp3",
+            2 => "mp2",
+            _ => "bin",
+        }
+    } else if data.starts_with(b"\x1a\x45\xdf\xa3") {
+        "webm"
+    } else {
+        image_ext(data)
+    }
+}
+
 struct Row {
     step: i64,
     time: f64,
@@ -243,6 +287,7 @@ fn index_shard(
                 if first.is_none() && event.has_values {
                     first = Some(time);
                 }
+                let mut audio_names = std::collections::BTreeSet::new();
                 for item in event.items {
                     match item {
                         Item::Scalar { tag, value } if supported_tag(tag) => {
@@ -310,6 +355,40 @@ fn index_shard(
                                     true,
                                 );
                             }
+                        }
+                        Item::Audio {
+                            tag,
+                            data,
+                            sample,
+                            value_ordinal,
+                        } if supported_tag(tag) => {
+                            let ext = audio_ext(data);
+                            let mut name = format!("{step:06}");
+                            let suffix = sample.map(|(sample, count)| {
+                                (
+                                    sample,
+                                    (count - 1).checked_ilog10().unwrap_or(0) as usize + 1,
+                                )
+                            });
+                            if let Some((sample, width)) = suffix {
+                                write!(name, "_{sample:0width$}").expect("formatting a string");
+                            }
+                            if !audio_names.insert((tag, suffix, ext)) {
+                                write!(name, "_v{value_ordinal}").expect("formatting a string");
+                            }
+                            write!(name, ".{ext}").expect("formatting a string");
+                            let offset = frame.offset
+                                + 12
+                                + (data.as_ptr() as usize - frame.data.as_ptr() as usize) as u64;
+                            index.dir.dir("audio".into()).tag(tag).store_file(
+                                name,
+                                Content::Span {
+                                    source: source.clone(),
+                                    offset,
+                                    len: data.len() as u64,
+                                },
+                                true,
+                            );
                         }
                         _ => {}
                     }

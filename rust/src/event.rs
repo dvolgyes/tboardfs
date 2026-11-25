@@ -28,6 +28,12 @@ pub(crate) enum Item<'a> {
         data: &'a [u8],
         sample: Option<(usize, usize)>,
     },
+    Audio {
+        tag: &'a str,
+        data: &'a [u8],
+        sample: Option<(usize, usize)>,
+        value_ordinal: usize,
+    },
     Histogram {
         tag: &'a str,
         buckets: Vec<[f64; 3]>,
@@ -254,10 +260,12 @@ fn summary<'a>(
     pr_budget: &mut usize,
 ) -> Result<()> {
     let mut wire = Wire::new(data);
+    let mut ordinal = 0;
     while let Some(tag) = wire.next()? {
         if tag == 10 {
             *has_values = true;
-            value(wire.bytes()?, items, histogram_budget, pr_budget)?;
+            value(wire.bytes()?, items, histogram_budget, pr_budget, ordinal)?;
+            ordinal += 1;
         } else {
             wire.skip(tag, 0)?;
         }
@@ -278,6 +286,7 @@ enum Value<'a> {
     Other,
     Scalar(Number),
     Image(Option<&'a [u8]>),
+    Audio(Option<&'a [u8]>),
     Tensor,
     Histogram,
 }
@@ -287,6 +296,7 @@ fn value<'a>(
     items: &mut Vec<Item<'a>>,
     histogram_budget: &mut usize,
     pr_budget: &mut usize,
+    ordinal: usize,
 ) -> Result<()> {
     let mut wire = Wire::new(data);
     let mut name = "";
@@ -301,13 +311,23 @@ fn value<'a>(
             10 => name = wire.string()?,
             21 => active = Value::Scalar(Number::Float(f32::from_bits(wire.fixed32()?) as f64)),
             34 => {
-                let image = legacy_image(wire.bytes()?)?;
+                let image = encoded_blob(wire.bytes()?)?;
                 if let Value::Image(current) = &mut active {
                     if image.is_some() {
                         *current = image;
                     }
                 } else {
                     active = Value::Image(image);
+                }
+            }
+            50 => {
+                let audio = encoded_blob(wire.bytes()?)?;
+                if let Value::Audio(current) = &mut active {
+                    if audio.is_some() {
+                        *current = audio;
+                    }
+                } else {
+                    active = Value::Audio(audio);
                 }
             }
             42 => {
@@ -317,7 +337,7 @@ fn value<'a>(
                 histogram.read(wire.bytes()?)?;
                 active = Value::Histogram;
             }
-            26 | 50 => {
+            26 => {
                 wire.bytes()?;
                 active = Value::Other;
             }
@@ -349,8 +369,21 @@ fn value<'a>(
                 sample: None,
             });
         }
+        Value::Audio(Some(data)) if !data.is_empty() => {
+            reserve_items(items, 1)?;
+            items.push(Item::Audio {
+                tag: name,
+                data,
+                sample: None,
+                value_ordinal: ordinal,
+            });
+        }
         Value::Tensor if tensor.dtype == DT_STRING => {
-            tensor.images(tensor_fields, plugin, name, items)?;
+            if plugin == "audio" {
+                tensor.audio(tensor_fields, name, ordinal, items)?;
+            } else {
+                tensor.images(tensor_fields, plugin, name, items)?;
+            }
         }
         Value::Tensor if plugin == "scalars" => {
             if let Some(value) = tensor.number() {
@@ -383,7 +416,7 @@ fn value<'a>(
     Ok(())
 }
 
-fn legacy_image(data: &[u8]) -> Result<Option<&[u8]>> {
+fn encoded_blob(data: &[u8]) -> Result<Option<&[u8]>> {
     let mut wire = Wire::new(data);
     let mut image = None;
     while let Some(tag) = wire.next()? {
@@ -1053,6 +1086,55 @@ impl<'a> Tensor<'a> {
         }
         Ok(())
     }
+    fn audio(
+        &self,
+        fields: &'a [u8],
+        name: &'a str,
+        value_ordinal: usize,
+        items: &mut Vec<Item<'a>>,
+    ) -> Result<()> {
+        if self.shape.unknown_rank || self.strings == 0 {
+            return Ok(());
+        }
+        let stride = if self.shape.rank == 1 && self.shape.first == self.strings as u64 {
+            1
+        } else if self.shape.rank == 2
+            && self.shape.second == 2
+            && self.shape.first.checked_mul(2) == Some(self.strings as u64)
+        {
+            2
+        } else {
+            return Ok(());
+        };
+        let total = self.strings / stride;
+        reserve_items(items, total)?;
+        let mut values = Wire::new(fields);
+        let mut index = 0;
+        while let Some(tag) = values.next()? {
+            if tag != 66 {
+                values.skip(tag, 0)?;
+                continue;
+            }
+            let mut tensor = Wire::new(values.bytes()?);
+            while let Some(field) = tensor.next()? {
+                if field != 66 {
+                    tensor.skip(field, 0)?;
+                    continue;
+                }
+                let data = tensor.bytes()?;
+                if index % stride == 0 {
+                    items.push(Item::Audio {
+                        tag: name,
+                        data,
+                        sample: (total > 1).then_some((index / stride, total)),
+                        value_ordinal,
+                    });
+                }
+                index += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1298,6 +1380,89 @@ mod tests {
                 Item::Image { sample, .. } => assert_eq!(*sample, Some((index, 2))),
                 _ => panic!("expected TF2 image"),
             }
+        }
+    }
+
+    #[test]
+    fn reads_tf1_audio_payload() {
+        let audio = bytes_field(4, b"RIFF\x00\x00\x00\x00WAVEaudio");
+        let mut value = bytes_field(1, b"train/audio");
+        value.extend(bytes_field(6, &audio));
+        let data = scalar_event(&value);
+        let event = decode(&data).unwrap();
+        assert_eq!(event.items.len(), 1);
+        match event.items[0] {
+            Item::Audio {
+                tag, data, sample, ..
+            } => {
+                assert_eq!(tag, "train/audio");
+                assert_eq!(data, b"RIFF\x00\x00\x00\x00WAVEaudio");
+                assert_eq!(sample, None);
+            }
+            _ => panic!("expected TF1 audio"),
+        }
+    }
+
+    #[test]
+    fn reads_tf2_audio_rows_and_omits_labels() {
+        let shape = [bytes_field(2, &[8, 2]), bytes_field(2, &[8, 2])].concat();
+        let mut tensor = vec![8, DT_STRING as u8];
+        tensor.extend(bytes_field(2, &shape));
+        tensor.extend(bytes_field(8, b"first clip"));
+        tensor.extend(bytes_field(8, b"first label"));
+        tensor.extend(bytes_field(8, b"second clip"));
+        tensor.extend(bytes_field(8, b"second label"));
+        let mut value = bytes_field(1, b"audio");
+        value.extend(bytes_field(8, &tensor));
+        value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, b"audio"))));
+        let data = scalar_event(&value);
+        let event = decode(&data).unwrap();
+        assert_eq!(event.items.len(), 2);
+        for (index, item) in event.items.iter().enumerate() {
+            match item {
+                Item::Audio { data, sample, .. } => {
+                    assert_eq!(*data, [b"first clip".as_slice(), b"second clip"][index]);
+                    assert_eq!(*sample, Some((index, 2)));
+                }
+                _ => panic!("expected TF2 audio"),
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_tf2_audio_with_unrepresentable_shape() {
+        let shape = [bytes_field(2, &[8, 1]), bytes_field(2, &[8, 3])].concat();
+        let mut tensor = vec![8, DT_STRING as u8];
+        tensor.extend(bytes_field(2, &shape));
+        for sample in [b"clip".as_slice(), b"label", b"extra"] {
+            tensor.extend(bytes_field(8, sample));
+        }
+        let mut value = bytes_field(1, b"audio");
+        value.extend(bytes_field(8, &tensor));
+        value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, b"audio"))));
+        let data = scalar_event(&value);
+        let event = decode(&data).unwrap();
+        assert!(event.items.is_empty());
+    }
+
+    #[test]
+    fn retains_empty_tf2_audio_samples() {
+        let shape = bytes_field(2, &[8, 1]);
+        let mut tensor = vec![8, DT_STRING as u8];
+        tensor.extend(bytes_field(2, &shape));
+        tensor.extend(bytes_field(8, b""));
+        let mut value = bytes_field(1, b"audio");
+        value.extend(bytes_field(8, &tensor));
+        value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, b"audio"))));
+        let data = scalar_event(&value);
+        let event = decode(&data).unwrap();
+        assert_eq!(event.items.len(), 1);
+        match event.items[0] {
+            Item::Audio { data, sample, .. } => {
+                assert!(data.is_empty());
+                assert_eq!(sample, None);
+            }
+            _ => panic!("expected empty TF2 audio sample"),
         }
     }
 
