@@ -9,7 +9,7 @@ use rayon::ThreadPool;
 
 use super::tree::Tree;
 use crate::name;
-use crate::source::{Root, Shard};
+use crate::source::{Discovered, Ordinary, Root, Shard};
 use crate::view::{self, Dir, LiveIndex};
 
 pub(crate) struct Refresh {
@@ -85,14 +85,22 @@ pub(super) struct Local {
     pub(super) shortened_children: usize,
     pub(super) names: name::Map,
     shards: Vec<Shard>,
+    ordinary: Vec<Ordinary>,
     index: Option<Box<LiveIndex>>,
     scanned: Instant,
     checked: Instant,
     dirty: bool,
+    ordinary_dirty: bool,
+    passthrough: bool,
 }
 
 impl Local {
+    #[cfg(test)]
     pub(super) fn new(path: PathBuf, now: Instant) -> Self {
+        Self::with_passthrough(path, now, false)
+    }
+
+    pub(super) fn with_passthrough(path: PathBuf, now: Instant, passthrough: bool) -> Self {
         Self {
             path,
             base: String::new(),
@@ -100,10 +108,13 @@ impl Local {
             shortened_children: 0,
             names: name::Map::new(),
             shards: Vec::new(),
+            ordinary: Vec::new(),
             index: None,
             scanned: now,
             checked: now,
             dirty: false,
+            ordinary_dirty: false,
+            passthrough,
         }
     }
 
@@ -122,28 +133,35 @@ pub(super) struct State {
 }
 
 impl State {
-    pub(super) fn new(runs: BTreeMap<PathBuf, Vec<Shard>>, now: Instant) -> Self {
+    pub(super) fn new(
+        runs: BTreeMap<PathBuf, Discovered>,
+        now: Instant,
+        passthrough: bool,
+    ) -> Self {
         let mut state = Self {
-            tree: Tree::new(Local::new(PathBuf::new(), now)),
+            tree: Tree::new(Local::with_passthrough(PathBuf::new(), now, passthrough)),
             paths: BTreeMap::from([(PathBuf::new(), INodeNo::ROOT)]),
         };
-        for (path, shards) in runs {
-            let ino = state.add(&path, now);
+        for (path, discovered) in runs {
+            let ino = state.add(&path, now, passthrough);
             let local = state.tree.local(ino);
-            local.shards = shards;
+            local.shards = discovered.events;
+            local.ordinary = discovered.ordinary;
+            local.ordinary_dirty = !local.ordinary.is_empty();
             local.dirty = true;
         }
         state
     }
 
-    fn add(&mut self, path: &Path, now: Instant) -> INodeNo {
+    fn add(&mut self, path: &Path, now: Instant, passthrough: bool) -> INodeNo {
         if let Some(&ino) = self.paths.get(path) {
             return ino;
         }
-        let parent = self.add(path.parent().expect("non-root folder"), now);
-        let ino = self
-            .tree
-            .source_dir(parent, Local::new(path.to_owned(), now));
+        let parent = self.add(path.parent().expect("non-root folder"), now, passthrough);
+        let ino = self.tree.source_dir(
+            parent,
+            Local::with_passthrough(path.to_owned(), now, passthrough),
+        );
         self.paths.insert(path.to_owned(), ino);
         ino
     }
@@ -178,7 +196,8 @@ impl State {
             return Ok(false);
         }
         let path = self.tree.local(ino).path.clone();
-        let listing = match indexer.root.list(&path) {
+        let passthrough = self.tree.local(ino).passthrough;
+        let listing = match indexer.root.scan(&path, passthrough) {
             Ok(listing) => listing,
             Err(err) if err.kind() == io::ErrorKind::NotFound => Default::default(),
             Err(err) => return Err(err),
@@ -193,7 +212,8 @@ impl State {
             .iter()
             .filter_map(|(_, child)| {
                 let node = self.tree.get(*child).expect("live child");
-                (node.owner == *child).then_some(*child)
+                (node.owner == *child && matches!(node.data, super::tree::Data::Dir(_)))
+                    .then_some(*child)
             })
             .collect();
         for child in old_dirs {
@@ -205,12 +225,14 @@ impl State {
                 self.remove(child);
             }
         }
-        for child in listing.dirs {
-            if !self.paths.contains_key(&child) {
-                for (path, shards) in indexer.root.discover(&child)? {
-                    let child = self.add(&path, now);
+        for child in listing.dirs.iter() {
+            if !self.paths.contains_key(child) {
+                for (path, discovered) in indexer.root.discover(child, passthrough)? {
+                    let child = self.add(&path, now, passthrough);
                     let local = self.tree.local(child);
-                    local.shards = shards;
+                    local.shards = discovered.events;
+                    local.ordinary = discovered.ordinary;
+                    local.ordinary_dirty = !local.ordinary.is_empty();
                     local.dirty = true;
                 }
             }
@@ -219,7 +241,9 @@ impl State {
         local.scanned = now;
         local.checked = now;
         local.dirty |= local.shards != listing.events;
+        local.ordinary_dirty |= local.ordinary != listing.ordinary;
         local.shards = listing.events;
+        local.ordinary = listing.ordinary;
         Ok(true)
     }
 
@@ -251,7 +275,10 @@ impl State {
     ) -> io::Result<()> {
         let local = self.tree.local(ino);
         let check_sidecars = checked && local.index.as_deref().is_some_and(LiveIndex::has_sidecars);
-        if !local.dirty && (local.shards.is_empty() || !(scanned || check_sidecars)) {
+        if !local.dirty
+            && !local.ordinary_dirty
+            && (local.shards.is_empty() || !(scanned || check_sidecars))
+        {
             return Ok(());
         }
         let dir = if local.shards.is_empty() {
@@ -274,8 +301,15 @@ impl State {
             )?
         };
         local.dirty = false;
+        let publish_ordinary = std::mem::take(&mut local.ordinary_dirty)
+            || (dir.is_some() && !local.ordinary.is_empty());
         if let Some(dir) = dir {
             self.tree.publish(ino, dir);
+        }
+        if publish_ordinary {
+            let ordinary = std::mem::take(&mut self.tree.local(ino).ordinary);
+            self.tree.publish_ordinary(ino, &ordinary);
+            self.tree.local(ino).ordinary = ordinary;
         }
         Ok(())
     }

@@ -140,6 +140,33 @@ def test_foreground_reports_only_the_accessed_run(
     )
 
 
+def test_mount_cli_disables_passthrough_when_requested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "runs"
+    mountpoint = tmp_path / "mnt"
+    source.mkdir()
+    mountpoint.mkdir()
+    _append(source / "events.out.tfevents", 0)
+    (source / "checkpoint.pt").write_bytes(b"checkpoint")
+    entries: list[str] = []
+    monkeypatch.setattr(
+        cli,
+        "mount",
+        lambda filesystem, *_args, **_kwargs: entries.extend(
+            name for name, _, _ in filesystem.readdir("/")
+        ),
+    )
+
+    result = CliRunner().invoke(
+        cli.main, [str(source), str(mountpoint), "--no-passthrough", "--quiet"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "scalars" in entries
+    assert "checkpoint.pt" not in entries
+
+
 @pytest.mark.parametrize("mountpoint", ["runs", "runs/mnt", "runs/a/../mnt"])
 def test_mount_cli_refuses_mountpoint_inside_source(
     tmp_path: Path, monkeypatch: Any, mountpoint: str

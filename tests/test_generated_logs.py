@@ -126,7 +126,10 @@ def test_tensorboardx_metadata_plugins_expose_clean_representations() -> None:
     assert hparams["session_start"]["hparams"]["optimizer"] == "sgd"
     assert hparams["metrics"]["hparam/loss"] == 0.25
     assert not any(name[:1].isdigit() for name in fs.readdir("/tensorboardx"))
-    assert "plugins" not in fs.readdir("/tensorboardx")
+    original = "/tensorboardx/plugins/profile/trace.json"
+    assert fs.read(original, 10000, 0) == fs.read(
+        "/tensorboardx/profile/trace.json", 10000, 0
+    )
 
 
 def test_tensorboard_scalars_and_media_expose_clean_representations() -> None:
@@ -190,7 +193,10 @@ def test_tensorboard_custom_scalars_expose_clean_representations() -> None:
         "loss",
         "train/f1_score",
     ]
-    assert "plugins" not in fs.readdir("/tensorboard")
+    original = "/tensorboard/plugins/profile/trace.json"
+    assert fs.read(original, 10000, 0) == fs.read(
+        "/tensorboard/profile/trace.json", 10000, 0
+    )
 
 
 def test_tensorboard_meshes_expose_clean_representations() -> None:

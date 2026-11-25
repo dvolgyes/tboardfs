@@ -1,5 +1,6 @@
 """Directory listings follow published trees without repeating warm work."""
 
+import os
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -66,6 +67,72 @@ def test_warm_listing_follows_discovery_and_collision_renames(tmp_path: Path) ->
     names = fs.readdir("/")
     assert "extra" not in names and "scalars~2" not in names
     assert names[2:] == sorted(names[2:])
+
+
+def test_passthrough_streams_regular_files_and_keeps_projection_names(
+    tmp_path: Path,
+) -> None:
+    run = tmp_path / "run"
+    run.mkdir()
+    _append(run / EVENTS, 0)
+    (run / "scalars").write_bytes(b"source collision")
+    other = tmp_path / "other"
+    other.mkdir()
+    nested = other / "nested"
+    nested.mkdir()
+    (nested / "child").write_bytes(b"nested data")
+    (other / "payload").write_bytes(b"abcdefgh")
+    external = tmp_path / "external"
+    external.write_bytes(b"not mounted")
+    (other / "link").symlink_to(external)
+    os.mkfifo(other / "fifo")
+
+    fs = TensorBoardFS(tmp_path)
+
+    assert "other" in fs.readdir("/")
+    assert fs.readdir("/other")[2:] == ["nested", "payload"]
+    assert fs.readdir("/other/nested")[2:] == ["child"]
+    run_names = fs.readdir("/run")
+    assert "events.out.tfevents.host" not in run_names
+    assert "scalars~2" in run_names
+    raw_fs = TensorBoardFS(tmp_path, raw=True)
+    assert "events.out.tfevents.host" not in raw_fs.readdir("/run")
+    assert fs.read("/other/payload", 3, 2) == b"cde"
+    handle = fs.open("/other/payload", 0)
+    try:
+        assert fs.read("/other/payload", 3, 4, handle) == b"efg"
+    finally:
+        fs.release("/other/payload", handle)
+    assert fs.read("/run/scalars~2", 100, 0) == b"source collision"
+
+
+def test_passthrough_discovery_and_pruning_of_new_branch_files(tmp_path: Path) -> None:
+    branch = tmp_path / "empty"
+    branch.mkdir()
+    fs = TensorBoardFS(tmp_path, refresh_age_seconds=0)
+    assert "empty" not in fs.readdir("/")
+
+    (branch / "payload").write_bytes(b"visible")
+    assert "empty" in fs.readdir("/")
+    assert fs.read("/empty/payload", 20, 0) == b"visible"
+
+    (branch / "payload").unlink()
+    assert "empty" not in fs.readdir("/")
+
+
+def test_passthrough_opt_out_and_stale_symlink_replacement(tmp_path: Path) -> None:
+    payload = tmp_path / "payload"
+    payload.write_bytes(b"safe")
+    fs = TensorBoardFS(tmp_path)
+    assert "payload" in fs.readdir("/")
+    payload.unlink()
+    payload.symlink_to(tmp_path / "replacement")
+    (tmp_path / "replacement").write_bytes(b"unsafe")
+    with pytest.raises(FileNotFoundError):
+        fs.read("/payload", 10, 0)
+
+    projection = TensorBoardFS(tmp_path, passthrough=False)
+    assert projection.readdir("/") == [".", ".."]
 
 
 def test_stamp_reused_subtree_does_not_visit_children() -> None:

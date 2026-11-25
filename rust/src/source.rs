@@ -72,6 +72,21 @@ pub(crate) struct Listing {
     pub dirs: Vec<PathBuf>,
     pub events: Vec<Shard>,
     pub files: Vec<PathBuf>,
+    pub ordinary: Vec<Ordinary>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Ordinary {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub modified: SystemTime,
+}
+
+pub(crate) struct Discovered {
+    pub events: Vec<Shard>,
+    pub ordinary: Vec<Ordinary>,
 }
 
 pub(crate) struct Source {
@@ -103,7 +118,7 @@ impl Root {
                 .iter()
                 .any(|code| err.raw_os_error() == Some(code.raw_os_error()))
             {
-                self.resolver.open(&self.dir, path)
+                self.resolver.open(&self.dir, path, true)
             } else {
                 Err(err)
             }
@@ -137,7 +152,32 @@ impl Root {
 
     pub fn list(&self, path: &Path) -> io::Result<Listing> {
         let dir = self.open_dir(path)?;
-        self.list_dir(path, &dir, identity(&dir)?, true)
+        self.list_dir(path, &dir, identity(&dir)?, true, false)
+    }
+
+    pub fn scan(&self, path: &Path, passthrough: bool) -> io::Result<Listing> {
+        let relative = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        let (dir, ordinary) = if passthrough {
+            match self.physical_handle(relative) {
+                Ok(handle) => (
+                    File::from(rustix::fs::open(
+                        fd_path(&handle),
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )?),
+                    true,
+                ),
+                Err(err) if unavailable(&err) => (self.open_dir(path)?, false),
+                Err(err) => return Err(err),
+            }
+        } else {
+            (self.open_dir(path)?, false)
+        };
+        self.list_dir(path, &dir, identity(&dir)?, true, ordinary)
     }
 
     pub fn list_beneath(&self, run: &Path, suffix: &Path) -> io::Result<Listing> {
@@ -147,7 +187,7 @@ impl Root {
         } else {
             open(&base, suffix, OFlags::RDONLY | OFlags::DIRECTORY)?
         };
-        self.list_dir(&run.join(suffix), &dir, identity(&dir)?, false)
+        self.list_dir(&run.join(suffix), &dir, identity(&dir)?, false, false)
     }
 
     fn list_dir(
@@ -156,6 +196,7 @@ impl Root {
         dir: &File,
         identity: (u64, u64),
         follow: bool,
+        ordinary: bool,
     ) -> io::Result<Listing> {
         let mut listing = Listing {
             identity,
@@ -175,7 +216,8 @@ impl Root {
                 continue;
             }
             let name = Path::new(OsStr::from_bytes(bytes));
-            if kind == FileType::RegularFile && !bytes.starts_with(b"events.out.tfevents") {
+            let event = bytes.starts_with(b"events.out.tfevents");
+            if !ordinary && kind == FileType::RegularFile && !event {
                 listing.files.push(path.join(name));
                 continue;
             }
@@ -195,10 +237,19 @@ impl Root {
                 continue;
             };
             let meta = handle.metadata()?;
+            if ordinary && !event && kind != FileType::Symlink && meta.is_file() {
+                listing.ordinary.push(Ordinary {
+                    path: child.clone(),
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    len: meta.len(),
+                    modified: meta.modified()?,
+                });
+            }
             if meta.is_dir() {
                 listing.dirs.push(child);
             } else if meta.is_file() {
-                if bytes.starts_with(b"events.out.tfevents") {
+                if event {
                     listing.events.push(Shard::new(child, &meta)?);
                 } else {
                     listing.files.push(child);
@@ -210,46 +261,82 @@ impl Root {
             .events
             .sort_unstable_by(|left, right| left.path.cmp(&right.path));
         listing.files.sort_unstable();
+        listing
+            .ordinary
+            .sort_unstable_by(|left, right| left.path.cmp(&right.path));
         Ok(listing)
     }
 
-    pub fn discover(&self, folder: &Path) -> io::Result<BTreeMap<PathBuf, Vec<Shard>>> {
+    pub fn discover(
+        &self,
+        folder: &Path,
+        passthrough: bool,
+    ) -> io::Result<BTreeMap<PathBuf, Discovered>> {
         let mut runs = BTreeMap::new();
         let mut ancestors = Vec::new();
         for path in folder.ancestors().skip(1) {
             let meta = self.open_dir(path)?.metadata()?;
             ancestors.push((meta.dev(), meta.ino()));
         }
-        self.discover_dir(folder, &mut ancestors, &mut runs)?;
+        self.discover_dir(folder, passthrough, &mut ancestors, &mut runs)?;
         Ok(runs)
     }
 
     fn discover_dir(
         &self,
         path: &Path,
+        passthrough: bool,
         ancestors: &mut Vec<(u64, u64)>,
-        runs: &mut BTreeMap<PathBuf, Vec<Shard>>,
+        runs: &mut BTreeMap<PathBuf, Discovered>,
     ) -> io::Result<()> {
-        let dir = match self.open_dir(path) {
-            Ok(dir) => dir,
+        let listing = match self.scan(path, passthrough) {
+            Ok(listing) => listing,
             Err(err) if unavailable(&err) => return Ok(()),
             Err(err) => return Err(err),
         };
-        let identity = identity(&dir)?;
+        let Listing {
+            dirs,
+            events,
+            ordinary,
+            identity,
+            ..
+        } = listing;
         if ancestors.contains(&identity) {
             return Ok(());
         }
-        let Listing { dirs, events, .. } = self.list_dir(path, &dir, identity, true)?;
-        drop(dir);
-        if !events.is_empty() {
-            runs.insert(path.to_owned(), events);
+        if !events.is_empty() || !ordinary.is_empty() {
+            runs.insert(path.to_owned(), Discovered { events, ordinary });
         }
         ancestors.push(identity);
         for child in dirs {
-            self.discover_dir(&child, ancestors, runs)?;
+            self.discover_dir(&child, passthrough, ancestors, runs)?;
         }
         ancestors.pop();
         Ok(())
+    }
+
+    fn physical_handle(&self, path: &Path) -> io::Result<File> {
+        open(&self.dir, path, OFlags::PATH).or_else(|err| {
+            if err.raw_os_error() == Some(Errno::XDEV.raw_os_error()) {
+                self.resolver.open(&self.dir, path, false)
+            } else {
+                Err(err)
+            }
+        })
+    }
+
+    fn pin_ordinary(&self, path: &Path) -> io::Result<(File, Metadata)> {
+        let handle = self.physical_handle(path)?;
+        let meta = handle.metadata()?;
+        if !meta.is_file() {
+            return Err(Errno::NOENT.into());
+        }
+        Ok((handle, meta))
+    }
+
+    pub fn open_ordinary(&self, path: &Path) -> io::Result<File> {
+        let (handle, _) = self.pin_ordinary(path)?;
+        File::open(fd_path(&handle))
     }
 
     fn regular_file(&self, path: &Path) -> io::Result<Option<(File, Metadata)>> {

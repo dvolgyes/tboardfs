@@ -1,5 +1,6 @@
 """Keep discovery, source checks, publications, and open handles local to one mount."""
 
+import os
 from dataclasses import dataclass, field
 from importlib.resources import files as package_files
 from pathlib import Path
@@ -12,6 +13,7 @@ from tboardfs.export_formats import FormatList, _ExportFormats
 from tboardfs.leaf_cache import _MountTree
 from tboardfs.model import EventFileCache, RunCache, SidecarEntry
 from tboardfs.mount_index import MountIndexKeywords, _IndexOptions, _SiblingSnapshot
+from tboardfs.passthrough import _SourceFile
 from tboardfs.run_tree import RunTree
 from tboardfs.verified_span import _FrameValidations, _VerifiedSpan
 
@@ -22,18 +24,21 @@ class _MountKeywords(MountIndexKeywords, total=False):
     epoch_breakdown: bool
     raw: bool
     histogram_formats: FormatList
+    passthrough: bool
     pr_curve_npy: bool
 
 
 class _RunView:
     """Keep the mount's run projection and append policy together."""
 
+    passthrough: bool
     raw: bool
     epochs: bool
     formats: _ExportFormats
     _guide: dict[str, Any]
 
     def __init__(self, scalars: FormatList, options: _MountKeywords) -> None:
+        self.passthrough = options.pop("passthrough", True) and hasattr(os, "O_PATH")
         self.raw = options.pop("raw", False)
         self.epochs = options.pop("epoch_breakdown", DEFAULT_EPOCH_BREAKDOWN)
         self.formats = _ExportFormats.parse(
@@ -91,6 +96,7 @@ class _Directory:
     siblings: _SiblingSnapshot | None = None
     children: set[tuple[str, ...]] = field(default_factory=set)
     owned: set[Path] = field(default_factory=set)
+    passthrough: dict[str, dict[str, Any]] = field(default_factory=dict)
     owner: tuple[str, ...] | None = None
     pieces: dict[tuple[str, ...], tuple[SidecarEntry, ...]] = field(
         default_factory=dict
@@ -127,7 +133,7 @@ class _FsState:
     )
     next_version: int = 1
     frame_validations: _FrameValidations = field(default_factory=_FrameValidations)
-    open_files: dict[int, tuple[bytes | _VerifiedSpan, float]] = field(
+    open_files: dict[int, tuple[bytes | _VerifiedSpan | _SourceFile, float]] = field(
         default_factory=dict
     )
     next_handle: int = 1
@@ -162,6 +168,6 @@ class _FsState:
 
     def _has_files(self, parts: tuple[str, ...]) -> bool:
         run = self.runs.get(parts)
-        return self.directories[parts].scanned_at is None or (
-            run is not None and bool(run.files)
+        return self.directories[parts].scanned_at is None or bool(
+            self.directories[parts].passthrough or (run is not None and run.files)
         )

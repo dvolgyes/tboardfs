@@ -1,9 +1,13 @@
 mod live;
 mod tree;
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +31,8 @@ struct Mount {
     indexer: Arc<Indexer>,
     ttl: Duration,
     read_buf: Mutex<Vec<u8>>,
+    ordinary_handles: Mutex<HashMap<u64, Arc<File>>>,
+    next_ordinary: AtomicU64,
     uid: u32,
     gid: u32,
 }
@@ -47,6 +53,7 @@ impl Mount {
         let (size, perm, nlink) = match &node.data {
             Data::Dir(_) => (0, 0o555, 2),
             Data::File(content) => (content.len(), 0o444, 1),
+            Data::Physical(_, size) => (*size, 0o444, 1),
         };
         FileAttr {
             ino,
@@ -280,28 +287,54 @@ impl Filesystem for Mount {
     }
 
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
-        let mut state = self.state.lock().unwrap();
-        match state.tree.visible(ino).map(|node| &node.data) {
-            Ok(Data::File(_)) if flags.acc_mode() == OpenAccMode::O_RDONLY => {
-                state.tree.hold(ino);
-                reply.opened(FileHandle(ino.0), FopenFlags::FOPEN_DIRECT_IO);
-            }
-            Ok(Data::File(_)) => reply.error(Errno::EROFS),
-            Ok(Data::Dir(_)) => reply.error(Errno::EISDIR),
-            Err(err) => reply.error(err),
+        if flags.acc_mode() != OpenAccMode::O_RDONLY {
+            return reply.error(Errno::EROFS);
         }
+        let path = {
+            let mut state = self.state.lock().unwrap();
+            let path = match state.tree.visible(ino).map(|node| &node.data) {
+                Ok(Data::Physical(path, _)) => Some(path.clone()),
+                Ok(Data::Dir(_)) => return reply.error(Errno::EISDIR),
+                Ok(Data::File(_)) => None,
+                Err(err) => return reply.error(err),
+            };
+            state.tree.hold(ino);
+            path
+        };
+        let handle = if let Some(path) = path {
+            match self.indexer.root.open_ordinary(&path) {
+                Ok(file) => {
+                    let handle = self.next_ordinary.fetch_add(1, Ordering::Relaxed);
+                    self.ordinary_handles
+                        .lock()
+                        .unwrap()
+                        .insert(handle, Arc::new(file));
+                    handle
+                }
+                Err(_) => {
+                    self.state.lock().unwrap().tree.release(ino);
+                    return reply.error(Errno::EIO);
+                }
+            }
+        } else {
+            ino.0
+        };
+        reply.opened(FileHandle(handle), FopenFlags::FOPEN_DIRECT_IO);
     }
 
     fn release(
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        handle: FileHandle,
         _: OpenFlags,
         _: Option<LockOwner>,
         _: bool,
         reply: ReplyEmpty,
     ) {
+        if handle.0 != ino.0 {
+            self.ordinary_handles.lock().unwrap().remove(&handle.0);
+        }
         self.state.lock().unwrap().tree.release(ino);
         reply.ok();
     }
@@ -310,7 +343,7 @@ impl Filesystem for Mount {
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        handle: FileHandle,
         offset: u64,
         size: u32,
         _: OpenFlags,
@@ -318,10 +351,33 @@ impl Filesystem for Mount {
         reply: ReplyData,
     ) {
         let state = self.state.lock().unwrap();
-        let content = match state.tree.get(ino).map(|node| &node.data) {
-            Ok(Data::File(content)) => content,
-            Ok(Data::Dir(_)) => return reply.error(Errno::EISDIR),
+        let node = match state.tree.get(ino) {
+            Ok(node) => node,
             Err(err) => return reply.error(err),
+        };
+        if matches!(node.data, Data::Physical(_, _)) {
+            drop(state);
+            let file = match self
+                .ordinary_handles
+                .lock()
+                .unwrap()
+                .get(&handle.0)
+                .cloned()
+            {
+                Some(file) => file,
+                None => return reply.error(Errno::EIO),
+            };
+            let mut buffer = self.read_buf.lock().unwrap();
+            let output = read_space(&mut buffer, size as usize);
+            return match file.read_at(output, offset) {
+                Ok(count) => reply.data(&output[..count]),
+                Err(err) => read_error(ino, err, reply),
+            };
+        }
+        let content = match &node.data {
+            Data::File(content) => content,
+            Data::Dir(_) => return reply.error(Errno::EISDIR),
+            Data::Physical(_, _) => unreachable!(),
         };
         let size = content.len().saturating_sub(offset).min(size.into()) as usize;
         if size == 0 {
@@ -349,14 +405,15 @@ pub(crate) fn mount(
     workers: usize,
     options: view::Options,
     refresh: Refresh,
+    passthrough: bool,
 ) -> io::Result<()> {
-    let runs = root.discover(Path::new(""))?;
+    let runs = root.discover(Path::new(""), passthrough)?;
     let newest = runs
         .iter()
-        .max_by_key(|(_, shards)| shards.iter().map(|shard| shard.modified).max())
-        .map(|(path, shards)| (path.clone(), shards.clone()));
+        .max_by_key(|(_, discovered)| discovered.events.iter().map(|shard| shard.modified).max())
+        .map(|(path, discovered)| (path.clone(), discovered.events.clone()));
     let ttl = TTL.min(refresh.check).min(refresh.scan.unwrap_or(TTL));
-    let state = State::new(runs, Instant::now());
+    let state = State::new(runs, Instant::now(), passthrough);
     let indexer = Arc::new(Indexer {
         root,
         pool: rayon::ThreadPoolBuilder::new()
@@ -372,6 +429,8 @@ pub(crate) fn mount(
         indexer: indexer.clone(),
         ttl,
         read_buf: Mutex::new(Vec::new()),
+        ordinary_handles: Mutex::new(HashMap::new()),
+        next_ordinary: AtomicU64::new(1 << 63),
         uid: rustix::process::geteuid().as_raw(),
         gid: rustix::process::getegid().as_raw(),
     };

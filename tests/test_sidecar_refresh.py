@@ -149,7 +149,7 @@ def test_group_sidecars_change_owner_when_nested_run_appears(tmp_path: Path) -> 
     profile.mkdir(parents=True)
     (profile / "trace").write_bytes(b"trace")
     fs = TensorBoardFS(tmp_path, refresh_age_seconds=0, source_check_seconds=0)
-    assert "group" not in fs.readdir("/")
+    assert fs.read("/group/inner/profile/trace", 20, 0) == b"trace"
     assert fs.read("/profile/trace", 20, 0) == b"trace"
 
     event = group / EVENTS
@@ -158,7 +158,7 @@ def test_group_sidecars_change_owner_when_nested_run_appears(tmp_path: Path) -> 
     with pytest.raises(FileNotFoundError):
         fs.readdir("/profile")
     event.unlink()
-    assert "group" not in fs.readdir("/")
+    assert fs.read("/group/inner/profile/trace", 20, 0) == b"trace"
     assert fs.read("/profile/trace", 20, 0) == b"trace"
 
 

@@ -45,6 +45,7 @@ from tboardfs.mount_index import (
 )
 from tboardfs.mount_state import _Directory, _FsState, _MountKeywords, _RunView
 from tboardfs.node_source import _NodeSource
+from tboardfs.passthrough import _Passthrough, _SourceFile
 from tboardfs.paths import _DirectoryNode, _Paths
 from tboardfs.render_cache import RenderCache, RenderKey
 from tboardfs.render_node import render_node
@@ -171,7 +172,11 @@ class TensorBoardFS:
         opened = self._open_file(file_handles)
         if opened is not None:
             content, mtime = opened
-            size = content.size if isinstance(content, _VerifiedSpan) else len(content)
+            size = (
+                content.size
+                if isinstance(content, (_VerifiedSpan, _SourceFile))
+                else len(content)
+            )
             return _FileAttributes(False, size, mtime, self.owner)
         if path is None:
             raise fuse_error(EINVAL)
@@ -211,7 +216,7 @@ class TensorBoardFS:
         del path
         with self._lock:
             opened = self._state.open_files.pop(handle, None)
-        if opened is not None and isinstance(opened[0], _VerifiedSpan):
+        if opened is not None and isinstance(opened[0], (_VerifiedSpan, _SourceFile)):
             opened[0].close()
         return 0
 
@@ -220,7 +225,7 @@ class TensorBoardFS:
         opened = self._open_file(file_handles)
         if opened is not None:
             content = opened[0]
-            if isinstance(content, _VerifiedSpan):
+            if isinstance(content, (_VerifiedSpan, _SourceFile)):
                 return content.read(size, offset)
             return content[offset : offset + size]
         node, key = self._locate(path)
@@ -408,14 +413,14 @@ class TensorBoardFS:
                 for parts in self._state.visible_dirs()
             }
         )
-        # The run trees have their times, so only the run folders get them.
         FileTimes.stamp_dirs(tree)
         return tree
 
     def _visible_run(self, parts: tuple[str, ...]) -> dict[str, Any] | None:
-        """Return the run's own tree, or leave its mount directory empty."""
+        """Return a run tree, or preserve a directory that contains source files."""
         run = self._state.runs.get(parts)
-        return self._run_tree(run) if run is not None and run.files else None
+        tree = self._run_tree(run) if run is not None and run.files else None
+        return _Passthrough.include(tree, self._state.directories[parts].passthrough)
 
     def _run_tree(self, run: RunCache) -> dict[str, Any]:
         cached = self._state.run_trees.get(run.run_parts)
@@ -427,7 +432,7 @@ class TensorBoardFS:
 
     def _open_file(
         self, file_handles: tuple[object, ...]
-    ) -> tuple[bytes | _VerifiedSpan, float] | None:
+    ) -> tuple[bytes | _VerifiedSpan | _SourceFile, float] | None:
         handle = file_handles[0] if file_handles else None
         if not isinstance(handle, int):
             return None
@@ -441,10 +446,15 @@ class TensorBoardFS:
         *,
         checked_paths: frozenset[Path] | None = None,
     ) -> int:
+        if node["type"] == "source":
+            return int(node["size"])
         size = _unrendered_size(node, self._allowed, checked_paths)
         return size if size is not None else len(self._node_bytes(node, key))
 
-    def _node_span(self, node: dict[str, Any]) -> _VerifiedSpan | None:
+    def _node_span(self, node: dict[str, Any]) -> _VerifiedSpan | _SourceFile | None:
+        if node["type"] == "source":
+            index = self._state.index
+            return _SourceFile.open(node["path"], index.mountpoint, index.storage)
         if node["type"] not in {"binary", "graph"}:
             return None
         entry: BinaryEntry | GraphEntry = node["entry"]
@@ -597,6 +607,11 @@ class TensorBoardFS:
         if scan:
             entries = _Paths.mount_entries(directory, self._allowed)
             local.scanned_at = now
+        if self._view.passthrough and entries is not None:
+            physical = _Passthrough.collect(directory, entries)
+            if physical != local.passthrough:
+                local.passthrough = physical
+                self._invalidate_tree()
         files, entries = self._run_sources(run, directory, entries)
         if reuse and run.files.keys() == set(files):
             self._refresh_sidecars(run, entries)
@@ -624,6 +639,7 @@ class TensorBoardFS:
             run_dir,
             self._allowed,
             self._state.index.mountpoint,
+            passthrough=self._view.passthrough,
         )
         self._update_children(parts, {(*parts, name) for name in names})
         return sidecars

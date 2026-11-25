@@ -152,5 +152,6 @@ def test_run_metadata_and_separate_v1_tools(fs: TensorBoardFS) -> None:
         np.frombuffer(value.tensor.tensor_content, dtype="<f4"), [1, 4, 9]
     )
     root = fs.readdir("/")
-    assert "tfdbg" not in root
+    debug = (ROOT / "tfdbg/squared.pb").read_bytes()
+    assert fs.read("/tfdbg/squared.pb", len(debug) + 1, 0) == debug
     assert "profile" not in root

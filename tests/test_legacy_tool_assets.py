@@ -95,7 +95,9 @@ def test_native_frame_contains_both_sections_and_padding() -> None:
 
 def test_beholder_ancillaries_are_not_events_or_typed_assets() -> None:
     fs = TensorBoardFS(RUN, raw=True)
-    assert {"plugins", "tensors", "images"}.isdisjoint(fs.readdir("/"))
+    assert {"tensors", "images"}.isdisjoint(fs.readdir("/"))
+    frame = (BEHOLDER / "frame.summary").read_bytes()
+    assert fs.read("/plugins/beholder/frame.summary", len(frame) + 1, 0) == frame
     assert fs.readdir("/raw")[2:] == ["events.out.tfevents.legacy-tools"]
 
 

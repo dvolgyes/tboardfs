@@ -70,6 +70,8 @@ struct Args {
     step_digits: u8,
     #[arg(short, long, help = "Include exact TFRecord frames under raw/")]
     raw: bool,
+    #[arg(long, help = "Omit ordinary source files from the mount")]
+    no_passthrough: bool,
     #[arg(
         short = 'S',
         long,
@@ -169,6 +171,7 @@ fn run(args: Args) -> io::Result<()> {
         args.index_workers.into(),
         options,
         refresh,
+        !args.no_passthrough,
     )
 }
 

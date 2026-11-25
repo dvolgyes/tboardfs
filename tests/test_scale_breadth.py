@@ -296,8 +296,10 @@ def test_native_sidecars_in_producer_layouts() -> None:
     assert auxiliary.fs.readdir("/projector")[2:] == ["projector_config.pbtxt"]
     assert auxiliary.fs.readdir("/raw")[2:] == ["events.out.tfevents.auxiliary"]
     legacy = _Probe(TensorBoardFS(_CASES / "legacy-tool-assets"))
-    assert "plugins" not in legacy.fs.readdir("/")
-    root = legacy.data("/profile/schema-only/host.op_profile.json")["byProgram"]
+    original = "/plugins/profile/schema-only/host.op_profile.json"
+    projected = "/profile/schema-only/host.op_profile.json"
+    assert legacy.read(original) == legacy.read(projected)
+    root = legacy.data(projected)["byProgram"]
     operations = [
         (node["xla"]["op"], node["metrics"]["rawTime"]) for node in root["children"]
     ]

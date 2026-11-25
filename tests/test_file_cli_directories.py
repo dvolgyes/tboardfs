@@ -24,11 +24,12 @@ def _logdir(tmp_path: Path) -> Path:
 def test_list_of_a_log_directory_matches_the_mount(tmp_path: Path) -> None:
     """Each run is a directory, with its sidecars, as in filesystem mode."""
     logs = _logdir(tmp_path)
+    (logs / "notes.txt").write_text("mount only")
 
     result = CliRunner().invoke(main, ["list", str(logs)])
 
     assert result.exit_code == 0
-    mounted = _files(TensorBoardFS(logs))
+    mounted = _files(TensorBoardFS(logs, passthrough=False))
     assert result.output.splitlines() == sorted(mounted)
     assert "/a/projector/projector_config.pbtxt" in result.output.splitlines()
 
@@ -50,7 +51,7 @@ def test_get_from_a_run_directory_has_tabs_at_the_root(tmp_path: Path) -> None:
 def test_copy_all_of_a_log_directory_copies_every_run(tmp_path: Path) -> None:
     """copy-all writes the files of all runs, with the mount's bytes."""
     logs = _logdir(tmp_path)
-    fs = TensorBoardFS(logs, raw=True)
+    fs = TensorBoardFS(logs, raw=True, passthrough=False)
 
     result = CliRunner().invoke(
         main, ["copy-all", str(logs), str(tmp_path / "out"), "--view", "both"]
@@ -70,7 +71,9 @@ def test_directory_listing_uses_the_format_options(tmp_path: Path) -> None:
 
     result = CliRunner().invoke(main, ["list", str(logs), *options])
 
-    expected = TensorBoardFS(logs, step_digits=3, scalar_formats="csv")
+    expected = TensorBoardFS(
+        logs, step_digits=3, scalar_formats="csv", passthrough=False
+    )
     assert result.exit_code == 0
     assert result.output.splitlines() == sorted(_files(expected))
     assert "/a/scalars/loss.csv" in result.output.splitlines()

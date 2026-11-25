@@ -189,20 +189,26 @@ def test_stat_validates_cold_topology_at_the_discovery_boundary(
     assert _times(fs, "/old") == (1000.0, 1000.0, 1000.0)
 
     clock[0] += 1
-    for missing in ("/old", "/replaced"):
-        with pytest.raises(FileNotFoundError):
-            fs.getattr(missing)
+    with pytest.raises(FileNotFoundError):
+        fs.getattr("/old")
+    status = fs.getattr("/replaced")
+    assert stat.S_ISREG(status["st_mode"])
+    assert status["st_size"] == len(b"not a directory")
+    assert fs.read("/replaced", 32, 0) == b"not a directory"
     assert _times(fs, "/new/child") == (2000.0, 2000.0, 2000.0)
     assert "scalars" in fs.readdir("/new/child")
 
 
-def test_stat_does_not_use_a_real_directory_placeholder_for_a_sidecar(
-    tmp_path: Path,
+@pytest.mark.parametrize("passthrough", [False, True])
+def test_stat_tracks_a_run_replaced_by_a_sidecar_directory(
+    tmp_path: Path, passthrough: bool
 ) -> None:
     _scalar(tmp_path, 1000.0, "root")
     plugins = tmp_path / "plugins"
     _scalar(plugins, 2000.0, "nested")
-    fs = TensorBoardFS(tmp_path, refresh_age_seconds=0, source_check_seconds=0)
+    fs = TensorBoardFS(
+        tmp_path, refresh_age_seconds=0, source_check_seconds=0, passthrough=passthrough
+    )
     assert "plugins" in fs.readdir("/")
     assert "scalars" in fs.readdir("/plugins")
     assert _times(fs, "/plugins") == (2000.0, 2000.0, 2000.0)
@@ -214,8 +220,15 @@ def test_stat_does_not_use_a_real_directory_placeholder_for_a_sidecar(
     trace.write_bytes(b"trace")
     os.utime(trace, (3000.0, 3000.0))
 
-    with pytest.raises(FileNotFoundError):
-        fs.getattr("/plugins")
+    if passthrough:
+        assert stat.S_ISDIR(fs.getattr("/plugins")["st_mode"])
+        with pytest.raises(FileNotFoundError):
+            fs.getattr("/plugins/scalars")
+        assert _times(fs, "/plugins/profile/trace") == (3000.0, 3000.0, 3000.0)
+        assert fs.read("/plugins/profile/trace", 32, 0) == b"trace"
+    else:
+        with pytest.raises(FileNotFoundError):
+            fs.getattr("/plugins")
     assert _times(fs, "/profile/trace") == (3000.0, 3000.0, 3000.0)
     assert _times(fs, "/profile") == (3000.0, 3000.0, 3000.0)
     assert fs.read("/profile/trace", 32, 0) == b"trace"

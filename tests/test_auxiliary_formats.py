@@ -41,8 +41,14 @@ def test_debugger_streams_are_not_discovered_as_training_events() -> None:
     assert fs.readdir("/raw")[2:] == [event.name]
     frames = sorted(_files(fs, "/raw"))
     assert b"".join(fs.read(p, 4096, 0) for p in frames) == event.read_bytes()
+    sources = [*streams, RUN / "projector_config.pbtxt", *RUN.glob("weights.*")]
+    native = {f"/{source.relative_to(RUN)}": source.read_bytes() for source in sources}
+    assert {
+        path: fs.read(path, len(data) + 1, 0) for path, data in native.items()
+    } == native
     assert all(
         p in {"/catalog.json", "/llms.txt"}
+        or p in native
         or p.startswith(("/scalars/", "/raw/", "/projector/"))
         for p in _files(fs)
     )

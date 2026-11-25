@@ -84,6 +84,11 @@ from tboardfs.stdlib_logging import StdlibToLoguru
     help="Disk budget for persistent indexes (requires --disk-index).",
 )
 @click.option("-r", "--raw", is_flag=True, help="Expose exact event frames under raw/.")
+@click.option(
+    "--no-passthrough",
+    is_flag=True,
+    help="Hide regular source files outside the TensorBoard projection.",
+)
 @EPOCH_BREAKDOWN
 @click.option("--foreground/--background", default=False, show_default=True)
 @click.option(
@@ -151,6 +156,7 @@ def main(
         disk_index=disk_index,
         disk_index_size_mb=cast(int, params["disk_index_size_mb"]),
         raw=cast(bool, params["raw"]),
+        passthrough=not cast(bool, params["no_passthrough"]),
     )
     try:
         mount(

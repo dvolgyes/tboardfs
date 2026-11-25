@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,6 +8,7 @@ use fuser::{Errno, FileHandle, FileType, Generation, INodeNo};
 
 use super::live::Local;
 use crate::name;
+use crate::source::Ordinary;
 use crate::view::{Content, Dir, Entry};
 
 type Listing = Vec<(String, INodeNo)>;
@@ -39,6 +41,7 @@ impl Folder {
 pub(super) enum Data {
     Dir(Folder),
     File(Content),
+    Physical(PathBuf, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,14 +67,14 @@ impl Node {
     pub(super) fn kind(&self) -> FileType {
         match self.data {
             Data::Dir(_) => FileType::Directory,
-            Data::File(_) => FileType::RegularFile,
+            Data::File(_) | Data::Physical(_, _) => FileType::RegularFile,
         }
     }
 
     pub(super) fn folder(&self) -> Result<&Folder, Errno> {
         match &self.data {
             Data::Dir(folder) => Ok(folder),
-            Data::File(_) => Err(Errno::ENOTDIR),
+            Data::File(_) | Data::Physical(_, _) => Err(Errno::ENOTDIR),
         }
     }
 }
@@ -118,7 +121,7 @@ impl Tree {
     pub(super) fn folder(&mut self, ino: INodeNo) -> &mut Folder {
         match &mut self.node(ino).data {
             Data::Dir(folder) => folder,
-            Data::File(_) => unreachable!(),
+            Data::File(_) | Data::Physical(_, _) => unreachable!(),
         }
     }
 
@@ -300,8 +303,10 @@ impl Tree {
                 let node = self.get(ino).expect("live child");
                 if node.owner == ino {
                     modified = modified.max(node.modified);
-                    physical.push(ino);
-                    continue;
+                    if matches!(node.data, Data::Dir(_)) {
+                        physical.push(ino);
+                        continue;
+                    }
                 }
                 while entries.peek().is_some_and(|(next, _)| *next < name) {
                     let (name, entry) = entries.next().expect("peeked entry");
@@ -340,6 +345,41 @@ impl Tree {
         }
         let modified = self.node(owner).modified;
         self.update_ancestors(owner, ancestor, previous, modified);
+    }
+
+    pub(super) fn publish_ordinary(&mut self, owner: INodeNo, files: &[Ordinary]) {
+        let mut entries = self.replace(owner);
+        entries.retain(|(_, ino)| {
+            if matches!(
+                self.get(*ino).expect("live entry").data,
+                Data::Physical(_, _)
+            ) {
+                self.detach(*ino);
+                false
+            } else {
+                true
+            }
+        });
+        for file in files {
+            let mut mapping = name::Map::new();
+            let encoded = name::component(
+                file.path.file_name().expect("physical file name"),
+                &mut mapping,
+            );
+            self.local(owner).names.extend(mapping);
+            let (name, index) = vacant(encoded, &entries);
+            let ino = self.push(
+                owner,
+                owner,
+                Data::Physical(file.path.clone(), file.len),
+                file.modified,
+            );
+            entries.insert(index, (name, ino));
+        }
+        if !self.local(owner).names.is_empty() {
+            self.insert_name_map(owner, &mut entries);
+        }
+        self.folder(owner).children = (!entries.is_empty()).then(|| Arc::new(entries));
     }
 
     fn update_ancestors(
@@ -557,6 +597,42 @@ mod tests {
             typed_tree.folder(root).child(OsStr::new("images")),
             Some(source)
         );
+    }
+
+    #[test]
+    fn ordinary_files_keep_generated_paths_and_use_collision_suffixes() {
+        let root = INodeNo::ROOT;
+        let now = Instant::now();
+        let mut tree = Tree::new(Local::new(PathBuf::new(), now));
+        let generated = tree.push(
+            root,
+            root,
+            Data::File(Content::Static(b"generated")),
+            UNIX_EPOCH,
+        );
+        tree.folder(root).children = Some(Arc::new(vec![("catalog.json".into(), generated)]));
+        tree.publish_ordinary(
+            root,
+            &[Ordinary {
+                path: PathBuf::from("/source/catalog.json"),
+                dev: 1,
+                ino: 2,
+                len: 8,
+                modified: UNIX_EPOCH,
+            }],
+        );
+        assert_eq!(
+            tree.folder(root).child(OsStr::new("catalog.json")),
+            Some(generated)
+        );
+        let physical = tree
+            .folder(root)
+            .child(OsStr::new("catalog.json~2"))
+            .unwrap();
+        assert!(matches!(
+            &tree.get(physical).unwrap().data,
+            Data::Physical(path, 8) if path == &PathBuf::from("/source/catalog.json")
+        ));
     }
 
     #[test]

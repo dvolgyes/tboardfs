@@ -91,6 +91,7 @@ class SingleEventTree:
                 epoch_breakdown=epoch_breakdown,
                 cache_size_mb=0,
                 raw=True,
+                passthrough=False,
             )
             self.tree = filesystem.virtual_tree()
             return

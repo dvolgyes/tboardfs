@@ -10,6 +10,7 @@ from pathlib import Path
 from tboardfs.constants import TENSORBOARD_EVENT_GLOB
 from tboardfs.model import SidecarEntry
 from tboardfs.open3d_asset import OPEN3D_PLUGIN, Open3DAsset
+from tboardfs.passthrough import _Passthrough
 from tboardfs.paths import _Paths
 from tboardfs.projector import CONFIG_NAME, _ProjectorConfig
 
@@ -55,18 +56,24 @@ class SidecarScan:
         run_dir: Path | None,
         allowed: Callable[[Path], bool],
         mountpoint: Path | None,
+        *,
+        passthrough: bool = False,
     ) -> tuple[set[str], list[SidecarEntry]]:
         """Find visible branches and keep sidecars from branches without logs."""
         children = set()
         sidecars: list[SidecarEntry] = []
-        for name in _Paths.child_names(directory, entries, owned):
+        for name in _Paths.child_names(
+            directory, entries, () if passthrough else owned
+        ):
             path = directory / name
             listings = _Paths.check_branch(
-                path, allowed, mountpoint, remember=run_dir is not None
+                path, allowed, mountpoint, remember=passthrough or run_dir is not None
             )
-            if listings is None:
+            if listings is None or (
+                passthrough and _Passthrough.contains_file(listings)
+            ):
                 children.add(name)
-            elif listings and run_dir is not None:
+            if listings and run_dir is not None and path not in owned:
                 sidecars.extend(
                     SidecarScan(path, run_dir, allowed).collect_group(listings)
                 )

@@ -55,7 +55,7 @@ impl Resolver {
             .map_err(|_| io::Error::other("resolver mount already registered"))
     }
 
-    pub(super) fn open(&self, root: &File, path: &Path) -> io::Result<File> {
+    pub(super) fn open(&self, root: &File, path: &Path, follow: bool) -> io::Result<File> {
         let path = path.as_os_str().as_bytes();
         if path.is_empty() {
             return Err(Errno::NOENT.into());
@@ -67,7 +67,8 @@ impl Resolver {
             root
         };
         let current = self.entry(base.try_clone()?, mounted, None)?;
-        Ok(self.walk(current, path, mounted, &mut 40)?.file)
+        let mut links = if follow { 40 } else { 0 };
+        Ok(self.walk(current, path, mounted, &mut links)?.file)
     }
 
     fn walk(
@@ -254,15 +255,26 @@ mod tests {
         let resolver = Resolver::new(&mount)?;
         let root = pin_dir(&root)?;
         for path in ["relative/data", "absolute", "relative/../outside/data"] {
-            assert!(resolver.open(&root, Path::new(path))?.metadata()?.is_file());
+            assert!(
+                resolver
+                    .open(&root, Path::new(path), true)?
+                    .metadata()?
+                    .is_file()
+            );
         }
+        assert!(resolver.open(&root, Path::new("absolute"), false).is_err());
+        assert!(
+            resolver
+                .open(&root, Path::new("relative/data"), false)
+                .is_err()
+        );
         for (path, errno) in [
             ("absolute/", Errno::NOTDIR),
             ("absolute/.", Errno::NOTDIR),
             ("guarded/file", Errno::XDEV),
             ("cycle", Errno::LOOP),
         ] {
-            let err = resolver.open(&root, Path::new(path)).unwrap_err();
+            let err = resolver.open(&root, Path::new(path), true).unwrap_err();
             assert_eq!(err.raw_os_error(), Some(errno.raw_os_error()), "{path}");
         }
         Ok(())

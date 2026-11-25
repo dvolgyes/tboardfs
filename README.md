@@ -128,6 +128,7 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - For version 2 and later event logs, `SessionLog.START` removes replaced rows and step files from the typed view. Raw
   frames and graphs remain available.
 - Use `--raw` to expose exact TFRecord frames, including records with no typed export.
+- Use `--no-passthrough` to show only TensorBoard exports and recognized sidecars.
 - Use `--step-digits` to set the minimum width of per-step file names, not raw TFRecord offsets.
 - Event-backed files use the producer timestamps, and sidecar files use their source modification times. Generated
   reports and raw TFRecord paths use the Unix epoch.
@@ -183,6 +184,17 @@ tboardfs runs in the background by default.
 
 With `--foreground`, it stays in the terminal until you stop it with Ctrl+C.
 
+On Linux, both mounts expose regular source files by default, even in directories without event logs.
+
+- Use `--no-passthrough` to disable this read-only view.
+- Neither mount passes through physical `events.out.tfevents*` files, even with `--raw`.
+- Passthrough excludes symbolic links, files reached through symbolic links, special files, and directories with no
+  visible files.
+- Runs reached through source symlinks still expose their generated files.
+- If a source entry conflicts with a generated path, it gets a `~2` suffix or the next available suffix.
+
+Recognized sidecars can appear both at their source paths and under the generated plugin tabs.
+
 To include raw frames alongside typed files, mount with `tboardfs --raw SOURCE MOUNTPOINT` or
 `tboardfs -r SOURCE MOUNTPOINT`.
 
@@ -195,6 +207,7 @@ The mount indexes other event files when you access their run's contents.
 | Option | Default | Meaning |
 | -- | -- | -- |
 | `-r`, `--raw` | off | Include the raw TFRecord view alongside typed files. |
+| `--no-passthrough` | off | Hide ordinary source files and retain TensorBoard exports and recognized sidecars. |
 | `--scalar-format LIST` | `json,tsv` | Select the formats for scalar tables only. |
 | `--histogram-format LIST` | `json,tsv,npz` | Select the formats for both histogram bucket tables and distribution percentile tables. |
 | `--pr-curve-npy` | off | Add NPY files for PR curves alongside JSON and TSV. |
@@ -246,6 +259,7 @@ SOURCE is one event file, a run directory, or a log directory.
 - Projector, profile, Open3D and other sidecar files require a run directory as SOURCE.
 - For a directory, the file paths use the same run layout as a mount, with typed and raw selection controlled by the
   command.
+- `tboardfs-file` does not pass through ordinary source files.
 
 | Command | Purpose |
 | -- | -- |
