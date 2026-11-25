@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
-    LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData, ReplyDirectory,
-    ReplyEntry, ReplyOpen, Request,
+    InitFlags, KernelConfig, LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEntry, ReplyOpen, Request,
 };
 use rayon::ThreadPool;
 
@@ -202,9 +202,47 @@ impl Mount {
         ino.map(|ino| tree.get(ino).map(|node| self.attr(ino, node)))
             .transpose()
     }
+
+    fn entries(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        mut add: impl FnMut(INodeNo, u64, &str, &Node) -> bool,
+    ) -> Result<(), Errno> {
+        self.index(ino)?;
+        let tree = self.tree.lock().unwrap();
+        let node = tree.get(ino)?;
+        let folder = node.folder()?;
+        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+        for (i, (target, name)) in [(ino, "."), (node.parent, "..")]
+            .into_iter()
+            .enumerate()
+            .skip(offset)
+        {
+            if add(target, (i + 1) as u64, name, tree.get(target)?) {
+                return Ok(());
+            }
+        }
+        for (i, (name, target)) in folder
+            .children
+            .iter()
+            .enumerate()
+            .skip(offset.saturating_sub(2))
+        {
+            if add(*target, (i + 3) as u64, name, tree.get(*target)?) {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Filesystem for Mount {
+    fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        let _ = config.add_capabilities(InitFlags::FUSE_DO_READDIRPLUS);
+        Ok(())
+    }
+
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let result = self.lookup_attr(parent, name).and_then(|result| {
             if result.is_some() {
@@ -236,33 +274,35 @@ impl Filesystem for Mount {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        if let Err(err) = self.index(ino) {
-            reply.error(err);
-            return;
+        match self.entries(ino, offset, |target, next, name, node| {
+            reply.add(target, next, node.kind(), name)
+        }) {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
         }
-        let tree = self.tree.lock().unwrap();
-        let node = tree.get(ino).expect("indexed inode");
-        let folder = node.folder().expect("indexed directory");
-        let offset = offset as usize;
-        let dots = [(ino, "."), (node.parent, "..")];
-        for (i, &(target, name)) in dots.iter().enumerate().skip(offset) {
-            if reply.add(target, (i + 1) as u64, FileType::Directory, name) {
-                reply.ok();
-                return;
-            }
+    }
+
+    fn readdirplus(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        match self.entries(ino, offset, |target, next, name, node| {
+            reply.add(
+                target,
+                next,
+                name,
+                &TTL,
+                &self.attr(target, node),
+                Generation(0),
+            )
+        }) {
+            Ok(()) => reply.ok(),
+            Err(err) => reply.error(err),
         }
-        for (i, (name, target)) in folder
-            .children
-            .iter()
-            .enumerate()
-            .skip(offset.saturating_sub(2))
-        {
-            let kind = tree.get(*target).expect("child inode").kind();
-            if reply.add(*target, (i + 3) as u64, kind, name) {
-                break;
-            }
-        }
-        reply.ok();
     }
 
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {

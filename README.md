@@ -93,6 +93,15 @@ rust/target/release/tboardfs-rust runs mnt-rust
 
 Run `fusermount3 -u mnt-rust` from another terminal to stop the foreground mount.
 
+For a static x86-64 GNU build, run:
+
+```sh
+RUSTFLAGS="-Ctarget-feature=+crt-static" \
+    cargo build --locked --release --target x86_64-unknown-linux-gnu --manifest-path rust/Cargo.toml
+```
+
+The static executable still needs kernel FUSE support and `fusermount3`.
+
 - The mount exposes encoded images, GIFs under `videos/`, and scalar rows in JSON and TSV, with epochs from scalar
   markers.
 - Use `--raw` to expose exact TFRecord frames, including records with no typed export.
@@ -105,6 +114,10 @@ Run `fusermount3 -u mnt-rust` from another terminal to stop the foreground mount
 - The prototype does not provide a disk index, live refresh, epoch directories, or `tboardfs-file`.
 - The prototype requires Linux 5.6 or later and rejects corrupt, incomplete, or oversized TFRecords within the affected
   run.
+
+On kernels that support `READDIRPLUS`, the Rust mount returns directory names and file attributes together.
+
+This reduces lookup requests during recursive reads but can slow listings that only need names.
 
 The mount formats shared scalar values once for JSON and TSV while preserving each format's representation of missing
 and nonfinite values.
