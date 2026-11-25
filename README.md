@@ -37,7 +37,7 @@ epoch   step    wall_time   relative_time   value
 tboardfs reads the logs of TensorFlow 1 and 2, Keras, PyTorch (`torch.utils.tensorboard`), PyTorch Lightning,
 tensorboardX, and other writers of the same event format.
 
-There are two ways to use it:
+The Python package has two commands:
 
 - `tboardfs` mounts a log directory with FUSE. The mount follows a training run while it writes new events.
 - `tboardfs-file` lists and copies the same virtual files without FUSE, for example in scripts, in containers, or on
@@ -78,6 +78,32 @@ Set `TBOARDFS_PURE_PYTHON=1` for a strict editable install on a machine without 
 If an installed extension cannot load, tboardfs reports the import error rather than hiding the installation problem.
 
 Reinstall from a pure Python wheel to use the portable implementation.
+
+## Experimental Rust Mount
+
+`tboardfs-rust` is a separate Linux proof of concept that leaves the Python package unchanged.
+
+Build it from the repository with Rust 1.85 or later:
+
+```sh
+cargo build --locked --release --manifest-path rust/Cargo.toml
+mkdir -p mnt-rust
+rust/target/release/tboardfs-rust runs mnt-rust
+```
+
+Run `fusermount3 -u mnt-rust` from another terminal to stop the foreground mount.
+
+- The mount exposes encoded images, GIFs under `videos/`, and scalar rows in JSON and TSV, with epochs from scalar
+  markers.
+- Use `--raw` to expose exact TFRecord frames, including records with no typed export.
+- The mount starts indexing the newest run in a background thread and uses four parser workers by default
+  (`--index-workers N`).
+- The mount reads a snapshot of regular event files from the source filesystem and does not follow source symlinks or
+  cross nested mount points.
+- Remount to see source changes.
+- The prototype does not provide a disk index, live refresh, epoch directories, or `tboardfs-file`.
+- The prototype requires Linux 5.6 or later and rejects corrupt, incomplete, or oversized TFRecords within the affected
+  run.
 
 ## Filesystem Mode
 
