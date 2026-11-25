@@ -19,39 +19,55 @@ pub(super) fn collect(root: &Root, run: &Path) -> io::Result<Vec<Asset>> {
     let Some(listing) = optional(root.list(run))? else {
         return Ok(Vec::new());
     };
+    let root_identity = listing.identity;
     let mut candidates = Vec::new();
-    let mut visited = HashSet::from([listing.identity]);
+    let mut dedicated_seen = HashSet::from([root_identity]);
+    let mut group_seen = HashSet::new();
+    let mut pending = Vec::new();
     let mut assets = BTreeMap::new();
     let mut references = Vec::new();
-    candidates.extend(
-        listing
-            .files
-            .iter()
-            .filter(|p| tab(run, p).is_some())
-            .cloned(),
-    );
-    for branch in &listing.dirs {
+    candidates.extend(listing.files.into_iter().filter_map(|path| {
+        let kind = tab(run, &path)?;
+        Some((path, kind))
+    }));
+    for branch in listing.dirs {
         let name = branch.file_name().unwrap().as_encoded_bytes();
         let dedicated = [b"plugins".as_slice(), b"profile", b"projector"]
             .iter()
             .any(|key| name.eq_ignore_ascii_case(key));
-        if !dedicated {
-            continue;
-        }
-        let mut pending = vec![branch.clone()];
+        let seen = if dedicated {
+            &mut dedicated_seen
+        } else {
+            group_seen.clear();
+            group_seen.insert(root_identity);
+            &mut group_seen
+        };
+        let start = candidates.len();
+        pending.push(branch);
         while let Some(dir) = pending.pop() {
             let Some(children) = optional(root.list(&dir))? else {
                 continue;
             };
-            if !visited.insert(children.identity) || !children.events.is_empty() {
+            if !seen.insert(children.identity) {
                 continue;
             }
-            candidates.extend(children.files.into_iter().filter(|p| tab(run, p).is_some()));
+            if !children.events.is_empty() {
+                if dedicated {
+                    continue;
+                }
+                // An event anywhere in an arbitrary branch rejects the whole group.
+                candidates.truncate(start);
+                pending.clear();
+                break;
+            }
+            candidates.extend(children.files.into_iter().filter_map(|path| {
+                let kind = tab(run, &path)?;
+                Some((path, kind))
+            }));
             pending.extend(children.dirs.into_iter().rev());
         }
     }
-    for path in candidates {
-        let kind = tab(run, &path).unwrap();
+    for (path, kind) in candidates {
         add(root, run, path, kind, &mut assets, &mut references)?;
     }
 

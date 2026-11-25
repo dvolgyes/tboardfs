@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fuser::{Errno, FileHandle, FileType, Generation, INodeNo};
 
@@ -10,6 +10,11 @@ use crate::name;
 use crate::view::{Content, Dir, Entry};
 
 type Listing = Vec<(String, INodeNo)>;
+
+enum Publish {
+    Visit(INodeNo, Dir),
+    Fold(INodeNo),
+}
 
 #[derive(Default)]
 pub(super) struct Folder {
@@ -255,6 +260,7 @@ impl Tree {
 
     pub(super) fn remove(&mut self, ino: INodeNo) {
         let parent = self.node(ino).parent;
+        let modified = self.node(ino).modified;
         let mut list = self.replace(parent);
         list.retain(|(_, child)| *child != ino);
         if self.local(ino).shortened {
@@ -263,44 +269,61 @@ impl Tree {
         }
         self.folder(parent).children = (!list.is_empty()).then(|| Arc::new(list));
         self.detach(ino);
+        self.update_ancestors(ino, parent, modified, UNIX_EPOCH);
     }
 
-    pub(super) fn publish(&mut self, owner: INodeNo, mut dir: Dir, modified: SystemTime) {
+    pub(super) fn publish(&mut self, owner: INodeNo, mut dir: Dir) {
+        let node = self.node(owner);
+        let (ancestor, previous) = (node.parent, node.modified);
         self.local(owner).names = dir.take_names();
-        let mut pending = vec![(owner, dir)];
-        while let Some((parent, dir)) = pending.pop() {
+        let mut pending = vec![Publish::Visit(owner, dir)];
+        while let Some(work) = pending.pop() {
+            let (parent, dir) = match work {
+                Publish::Visit(parent, dir) => (parent, dir),
+                Publish::Fold(ino) => {
+                    let node = self.node(ino);
+                    let (parent, modified) = (node.parent, node.modified);
+                    let node = self.node(parent);
+                    node.modified = node.modified.max(modified);
+                    continue;
+                }
+            };
+            if parent != owner {
+                pending.push(Publish::Fold(parent));
+            }
             let old = self.replace(parent);
             let mut physical = Vec::new();
             let mut children = Vec::with_capacity(dir.0.len());
             let mut entries = dir.0.into_iter().peekable();
-            self.node(parent).modified = modified;
+            let mut modified = UNIX_EPOCH;
             for (name, ino) in old {
                 let node = self.get(ino).expect("live child");
                 if node.owner == ino {
+                    modified = modified.max(node.modified);
                     physical.push(ino);
                     continue;
                 }
                 while entries.peek().is_some_and(|(next, _)| *next < name) {
                     let (name, entry) = entries.next().expect("peeked entry");
-                    let ino = self.entry(parent, owner, entry, modified, &mut pending);
+                    let ino = self.entry(parent, owner, entry, &mut modified, &mut pending);
                     children.push((name, ino));
                 }
                 if entries.peek().is_some_and(|(next, _)| *next == name) {
                     let (_, entry) = entries.next().expect("peeked entry");
                     let next = match entry {
                         Entry::Dir(dir) if matches!(self.node(ino).data, Data::Dir(_)) => {
-                            pending.push((ino, dir));
+                            pending.push(Publish::Visit(ino, dir));
                             children.push((name, ino));
                             continue;
                         }
-                        entry => self.entry(parent, owner, entry, modified, &mut pending),
+                        entry => self.entry(parent, owner, entry, &mut modified, &mut pending),
                     };
                     children.push((name, next));
                 }
                 self.detach(ino);
             }
             for (name, entry) in entries {
-                let ino = self.entry(parent, owner, entry, modified, &mut pending);
+                let ino = self.entry(parent, owner, entry, &mut modified, &mut pending);
                 children.push((name, ino));
             }
             if parent == owner {
@@ -313,6 +336,40 @@ impl Tree {
                 }
             }
             self.folder(parent).children = (!children.is_empty()).then(|| Arc::new(children));
+            self.node(parent).modified = modified;
+        }
+        let modified = self.node(owner).modified;
+        self.update_ancestors(owner, ancestor, previous, modified);
+    }
+
+    fn update_ancestors(
+        &mut self,
+        mut child: INodeNo,
+        mut parent: INodeNo,
+        mut previous: SystemTime,
+        mut modified: SystemTime,
+    ) {
+        while child != parent && previous != modified {
+            let node = self.get(parent).expect("live parent");
+            let before = node.modified;
+            let after = if modified > before {
+                modified
+            } else if previous == before && modified < before {
+                node.folder()
+                    .expect("parent directory")
+                    .entries()
+                    .iter()
+                    .map(|(_, ino)| self.get(*ino).expect("live child").modified)
+                    .max()
+                    .unwrap_or(UNIX_EPOCH)
+            } else {
+                break;
+            };
+            child = parent;
+            parent = node.parent;
+            self.node(child).modified = after;
+            previous = before;
+            modified = after;
         }
     }
 
@@ -321,16 +378,20 @@ impl Tree {
         parent: INodeNo,
         owner: INodeNo,
         entry: Entry,
-        modified: SystemTime,
-        pending: &mut Vec<(INodeNo, Dir)>,
+        modified: &mut SystemTime,
+        pending: &mut Vec<Publish>,
     ) -> INodeNo {
         match entry {
             Entry::Dir(dir) => {
-                let ino = self.push(parent, owner, Data::Dir(Folder::default()), modified);
-                pending.push((ino, dir));
+                let ino = self.push(parent, owner, Data::Dir(Folder::default()), UNIX_EPOCH);
+                pending.push(Publish::Visit(ino, dir));
                 ino
             }
-            Entry::File(file) => self.push(parent, owner, Data::File(file.content), modified),
+            Entry::File(file) => {
+                let time = UNIX_EPOCH + Duration::from_nanos(file.modified_ns);
+                *modified = (*modified).max(time);
+                self.push(parent, owner, Data::File(file.content), time)
+            }
         }
     }
 
@@ -491,10 +552,39 @@ mod tests {
             typed_tree.folder(root).child(OsStr::new("images~2")),
             Some(source)
         );
-        typed_tree.publish(root, Dir::default(), UNIX_EPOCH);
+        typed_tree.publish(root, Dir::default());
         assert_eq!(
             typed_tree.folder(root).child(OsStr::new("images")),
             Some(source)
         );
+    }
+
+    #[test]
+    fn directory_times_follow_maximum_after_decreases_and_removals() {
+        let root = INodeNo::ROOT;
+        let now = Instant::now();
+        let mut tree = Tree::new(Local::new(PathBuf::new(), now));
+        let parent = tree.source_dir(root, Local::new("organization".into(), now));
+        let run = tree.source_dir(parent, Local::new("run".into(), now));
+        let sibling = tree.source_dir(parent, Local::new("sibling".into(), now));
+        let later = UNIX_EPOCH + Duration::from_secs(10);
+        let earlier = UNIX_EPOCH + Duration::from_secs(5);
+        let older = UNIX_EPOCH + Duration::from_secs(3);
+        tree.node(run).modified = later;
+        tree.node(sibling).modified = earlier;
+        tree.node(parent).modified = later;
+        tree.node(root).modified = later;
+
+        tree.node(run).modified = older;
+        tree.update_ancestors(run, parent, later, older);
+        assert_eq!(tree.get(parent).unwrap().modified, earlier);
+        assert_eq!(tree.get(root).unwrap().modified, earlier);
+
+        tree.node(run).modified = later;
+        tree.node(parent).modified = later;
+        tree.node(root).modified = later;
+        tree.remove(run);
+        assert_eq!(tree.get(parent).unwrap().modified, earlier);
+        assert_eq!(tree.get(root).unwrap().modified, earlier);
     }
 }

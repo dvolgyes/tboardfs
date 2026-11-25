@@ -2,6 +2,8 @@ use std::io::{self, Read};
 
 use flate2::bufread::DeflateDecoder;
 
+mod office;
+
 const NPY: &[u8] = b"\x93NUMPY";
 const LOCAL: &[u8] = b"PK\x03\x04";
 const CENTRAL: &[u8] = b"PK\x01\x02";
@@ -230,8 +232,10 @@ fn zip_extension(data: &[u8]) -> Option<&'static str> {
     }
     let mut names = [&[][..]; MAX_ENTRIES];
     let mut records = directory;
-    let mut eligible = true;
+    let mut inspectable = true;
     let mut all_npy = true;
+    let mut npy_headers = true;
+    let mut office = office::Evidence::default();
     for i in 0..count {
         if !records.starts_with(CENTRAL) {
             return None;
@@ -241,21 +245,23 @@ fn zip_extension(data: &[u8]) -> Option<&'static str> {
         let record_end = extra_end + usize::from(u16_at(records, 32)?);
         let name = records.get(46..name_end)?;
         let extra = records.get(name_end..extra_end)?;
-        let (payload, size, method, flags) =
-            member(data.get(..directory_at)?, records, name, extra)?;
-        eligible = eligible
-            && flags & 0x2041 == 0
-            && matches!(method, 0 | 8)
-            && name.ends_with(b".npy")
+        let member = member(data.get(..directory_at)?, records, name, extra)?;
+        inspectable = inspectable
+            && member.flags & 0x2041 == 0
+            && matches!(member.method, 0 | 8)
             && !name.contains(&0)
             && !names[..i].contains(&name);
-        if eligible && all_npy {
-            let limit = size.min(MAX_NPY_PREFIX as u64) as usize;
-            all_npy = if method == 0 {
-                npz_header(&payload[..limit]).is_some()
-            } else {
-                deflated_npy(payload, limit).unwrap_or(false)
-            };
+        all_npy &= name.ends_with(b".npy");
+        if inspectable {
+            office.record(name, member);
+            if all_npy && npy_headers {
+                let limit = member.size.min(MAX_NPY_PREFIX as u64) as usize;
+                npy_headers = if member.method == 0 {
+                    npz_header(&member.payload[..limit]).is_some()
+                } else {
+                    deflated_npy(member.payload, limit).unwrap_or(false)
+                };
+            }
         }
         names[i] = name;
         records = records.get(record_end..)?;
@@ -263,10 +269,12 @@ fn zip_extension(data: &[u8]) -> Option<&'static str> {
     if !records.is_empty() {
         return None;
     }
-    if eligible && all_npy {
-        Some("npz")
-    } else {
+    if !inspectable {
         Some("zip")
+    } else if all_npy {
+        Some(if npy_headers { "npz" } else { "zip" })
+    } else {
+        Some(office.extension(&names[..count]).unwrap_or("zip"))
     }
 }
 
@@ -332,12 +340,18 @@ fn directory(data: &[u8]) -> Option<(usize, usize, usize, bool)> {
     ))
 }
 
-fn member<'a>(
-    data: &'a [u8],
-    record: &[u8],
-    name: &[u8],
-    mut extra: &[u8],
-) -> Option<(&'a [u8], u64, u16, u16)> {
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    payload: &'a [u8],
+    size: u64,
+    compressed: usize,
+    offset: usize,
+    crc: u32,
+    method: u16,
+    flags: u16,
+}
+
+fn member<'a>(data: &'a [u8], record: &[u8], name: &[u8], mut extra: &[u8]) -> Option<Member<'a>> {
     let size = u32_at(record, 24)?;
     let compressed = u32_at(record, 20)?;
     let offset = u32_at(record, 42)?;
@@ -363,13 +377,14 @@ fn member<'a>(
     let local = data.get(offset..)?;
     let flags = u16_at(record, 8)?;
     let method = u16_at(record, 10)?;
+    let crc = u32_at(record, 16)?;
     if !local.starts_with(LOCAL) || u16_at(local, 6)? != flags || u16_at(local, 8)? != method {
         return None;
     }
     if flags & 8 == 0 {
         let local_compressed = u32_at(local, 18)?;
         let local_size = u32_at(local, 22)?;
-        if u32_at(local, 14)? != u32_at(record, 16)?
+        if u32_at(local, 14)? != crc
             || (local_compressed != u32::MAX && u64::from(local_compressed) != compressed)
             || (local_size != u32::MAX && u64::from(local_size) != size)
         {
@@ -384,10 +399,17 @@ fn member<'a>(
     if method == 0 && flags & 0x2041 == 0 && size != compressed {
         return None;
     }
-    let payload = local
-        .get(start..)?
-        .get(..usize::try_from(compressed).ok()?)?;
-    Some((payload, size, method, flags))
+    let compressed = usize::try_from(compressed).ok()?;
+    let payload = local.get(start..)?.get(..compressed)?;
+    Some(Member {
+        payload,
+        size,
+        compressed,
+        offset,
+        crc,
+        method,
+        flags,
+    })
 }
 fn zip64_value(value: u32, extra: &[u8]) -> Option<(u64, &[u8])> {
     if value == u32::MAX {

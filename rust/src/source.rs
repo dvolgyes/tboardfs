@@ -338,6 +338,10 @@ impl Source {
         &self.stamp
     }
 
+    pub(crate) fn mtime(&self) -> (i64, i64) {
+        self.stamp.mtime
+    }
+
     pub fn check(&self) -> io::Result<()> {
         if Stamp::from(&self.file.metadata()?) == self.stamp {
             Ok(())

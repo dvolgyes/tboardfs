@@ -110,6 +110,7 @@ pub(crate) struct Dir(
 #[derive(Clone)]
 pub(crate) struct Leaf {
     pub content: Content,
+    pub(crate) modified_ns: u64,
     projection: Projection,
     scalar_tag: Option<Arc<str>>,
 }
@@ -164,7 +165,11 @@ impl Dir {
     }
 
     fn store_file(&mut self, name: String, content: Content, replace: bool) {
-        self.store_leaf(name, content, replace, Projection::None);
+        self.store_leaf(name, content, replace, Projection::None, 0);
+    }
+
+    fn timed_file(&mut self, name: String, content: Content, modified_ns: u64) {
+        self.store_leaf(name, content, false, Projection::None, modified_ns);
     }
 
     fn store_leaf(
@@ -173,6 +178,7 @@ impl Dir {
         content: Content,
         replace: bool,
         projection: Projection,
+        modified_ns: u64,
     ) -> &mut Leaf {
         let collision = |name: &str| match self.0.get(name) {
             Some(Entry::Dir(_)) => true,
@@ -190,6 +196,7 @@ impl Dir {
         };
         let file = Entry::File(Leaf {
             content,
+            modified_ns,
             projection,
             scalar_tag: None,
         });
@@ -207,16 +214,23 @@ impl Dir {
         leaf
     }
 
-    fn step_file(&mut self, name: String, content: Content, replace: bool, step: i64) {
-        self.store_leaf(name, content, replace, Projection::Step(step));
+    fn step_file(&mut self, name: String, content: Content, replace: bool, step: i64, time: f64) {
+        self.store_leaf(
+            name,
+            content,
+            replace,
+            Projection::Step(step),
+            wall_ns(time),
+        );
     }
 
-    fn step_bytes(&mut self, stem: &str, ext: &str, bytes: Vec<u8>, step: i64) {
+    fn step_bytes(&mut self, stem: &str, ext: &str, bytes: Vec<u8>, step: i64, time: f64) {
         self.step_file(
             format!("{stem}.{ext}"),
             Content::Bytes(Arc::new(bytes)),
             true,
             step,
+            time,
         );
     }
 
@@ -232,6 +246,18 @@ impl Dir {
             },
         });
     }
+}
+
+fn wall_ns(time: f64) -> u64 {
+    if !(0.0..(1_u64 << 33) as f64).contains(&time) {
+        return 0;
+    }
+    let secs = time as u64;
+    secs * 1_000_000_000 + ((time - secs as f64) * 1_000_000_000.0) as u64
+}
+
+fn newer(old: f64, time: f64) -> f64 {
+    if time > old { time } else { old }
 }
 
 fn supported_tag(tag: &str) -> bool {
@@ -313,19 +339,22 @@ fn audio_ext(data: &[u8]) -> &'static str {
 #[derive(Clone)]
 struct Series {
     rows: Vec<Row>,
-    groups: Vec<(usize, Dtype)>,
+    groups: Vec<(usize, Dtype, f64)>,
     shard: usize,
     shard_dtype: Dtype,
+    shard_time: f64,
     mixed: bool,
 }
 
 impl Series {
     fn new(row: Row, dtype: Dtype, shard: usize) -> Self {
+        let shard_time = row.time;
         Self {
             rows: vec![row],
             groups: Vec::new(),
             shard,
             shard_dtype: dtype,
+            shard_time,
             mixed: false,
         }
     }
@@ -333,18 +362,22 @@ impl Series {
     fn push(&mut self, row: Row, dtype: Dtype, shard: usize) {
         if self.shard != shard {
             if self.rows.len() > self.previous_rows() {
-                self.groups.push((self.rows.len(), self.shard_type()));
+                self.groups
+                    .push((self.rows.len(), self.shard_type(), self.shard_time));
             }
             self.shard = shard;
             self.shard_dtype = dtype;
+            self.shard_time = row.time;
             self.mixed = false;
+        } else {
+            self.shard_time = row.time;
         }
         self.mixed |= self.shard_dtype != dtype;
         self.rows.push(row);
     }
 
     fn previous_rows(&self) -> usize {
-        self.groups.last().map_or(0, |&(end, _)| end)
+        self.groups.last().map_or(0, |&(end, _, _)| end)
     }
 
     fn shard_type(&self) -> Dtype {
@@ -357,13 +390,22 @@ impl Series {
 
     fn dtype(&self) -> Dtype {
         let mut dtypes = Dtypes::default();
-        for &(_, dtype) in &self.groups {
+        for &(_, dtype, _) in &self.groups {
             dtypes.add(dtype);
         }
         if self.rows.len() > self.previous_rows() {
             dtypes.add(self.shard_type());
         }
         dtypes.common()
+    }
+
+    fn modified_time(&self) -> f64 {
+        self.groups
+            .iter()
+            .map(|&(_, _, time)| time)
+            .chain((self.rows.len() > self.previous_rows()).then_some(self.shard_time))
+            .reduce(newer)
+            .unwrap_or(0.0)
     }
 
     fn retain_before(&mut self, limit: i64) {
@@ -379,7 +421,7 @@ impl Series {
             keep
         });
         let mut prev = 0;
-        self.groups.retain(|&(end, _)| {
+        self.groups.retain(|&(end, _, _)| {
             let keep = end != prev;
             prev = end;
             keep
@@ -412,20 +454,24 @@ impl Markers {
     }
 }
 
-type Fallbacks = BTreeMap<(&'static str, Option<String>, String, i64), Vec<u8>>;
+type Fallbacks = BTreeMap<(&'static str, Option<String>, String, i64), (Vec<u8>, f64)>;
+type Embedded = BTreeMap<String, BTreeMap<String, (i64, Span, f64)>>;
+type Graphs = Vec<(Span, f64)>;
+type Layouts = Vec<(i64, Option<Arc<Vec<u8>>>, f64)>;
 
 #[derive(Clone, Default)]
 struct Index {
     dir: Dir,
     scalars: Scalars,
     histograms: Histograms,
+    hist_mtimes: BTreeMap<String, BTreeMap<usize, (i64, f64)>>,
     fallbacks: Fallbacks,
-    embedded: BTreeMap<String, BTreeMap<String, (i64, Span)>>,
-    graphs: Vec<Span>,
-    meta_graphs: Vec<Span>,
-    meshes: BTreeMap<(String, i64), Arc<mesh::Group>>,
+    embedded: Embedded,
+    graphs: Graphs,
+    meta_graphs: Graphs,
+    meshes: BTreeMap<(String, i64), (Arc<mesh::Group>, f64)>,
     hparams: Hparams,
-    layouts: Vec<(i64, Arc<Vec<u8>>)>,
+    layouts: Layouts,
     metadata: event::RunMetadata,
     version: f64,
     names: name::Map,
@@ -451,20 +497,39 @@ impl Index {
             series.split_off(&step);
             !series.is_empty()
         });
+        self.hist_mtimes.retain(|tag, shards| {
+            shards.retain(|&id, (min_step, _)| id == shard || *min_step < step);
+            !shards.is_empty() && self.histograms.contains_key(tag)
+        });
         self.fallbacks.retain(|(_, _, _, time), _| *time < step);
         self.embedded.retain(|_, files| {
-            files.retain(|_, (time, _)| *time < step);
+            files.retain(|_, (time, _, _)| *time < step);
             !files.is_empty()
         });
         self.meshes.retain(|(_, time), _| *time < step);
         self.hparams.purge(step);
-        self.layouts.retain(|(time, _)| *time < step);
+        self.layouts.retain(|(time, _, _)| *time < step);
     }
 
-    fn layout(&mut self, step: i64, layout: Vec<u8>) {
-        if self.layouts.last().is_none_or(|(time, _)| step < *time) {
-            self.layouts.push((step, Arc::new(layout)));
+    fn layout(&mut self, step: i64, layout: Vec<u8>, time: f64) {
+        if let Some((_, _, latest)) = self.layouts.iter_mut().find(|(seen, _, _)| *seen == step) {
+            *latest = newer(*latest, time);
+            return;
         }
+        let selected = self
+            .layouts
+            .iter()
+            .filter_map(|(step, data, _)| data.as_ref().map(|_| *step))
+            .min();
+        let data = if selected.is_none_or(|selected| step < selected) {
+            for (_, data, _) in &mut self.layouts {
+                *data = None;
+            }
+            Some(Arc::new(layout))
+        } else {
+            None
+        };
+        self.layouts.push((step, data, time));
     }
 }
 
@@ -495,13 +560,13 @@ fn rebind_source(index: &mut Index, old: &Arc<Source>, new: &Arc<Source>) {
     }
     visit(&mut index.dir, old, new);
     for files in index.embedded.values_mut() {
-        for (_, span) in files.values_mut() {
+        for (_, span, _) in files.values_mut() {
             if Arc::ptr_eq(&span.source, old) {
                 span.source = new.clone();
             }
         }
     }
-    for span in index.graphs.iter_mut().chain(&mut index.meta_graphs) {
+    for (span, _) in index.graphs.iter_mut().chain(&mut index.meta_graphs) {
         if Arc::ptr_eq(&span.source, old) {
             span.source = new.clone();
         }
@@ -662,12 +727,23 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
             .map(|row| (tag.as_str(), series.dtype().cast(row.value)))
     });
     if let Some(json) = hparams.render(metrics) {
-        dir.dir("hparams".into())
-            .file("hparams.json".into(), Content::Bytes(Arc::new(json)));
+        dir.dir("hparams".into()).timed_file(
+            "hparams.json".into(),
+            Content::Bytes(Arc::new(json)),
+            wall_ns(hparams.modified_time()),
+        );
     }
-    if let Some((_, json)) = layouts.into_iter().next() {
-        dir.dir("custom_scalars".into())
-            .file("layout.json".into(), Content::Bytes(json));
+    if let Some((_, Some(json), _)) = layouts.iter().min_by_key(|(step, _, _)| *step) {
+        let time = layouts
+            .iter()
+            .map(|(_, _, time)| *time)
+            .reduce(newer)
+            .unwrap_or(0.0);
+        dir.dir("custom_scalars".into()).timed_file(
+            "layout.json".into(),
+            Content::Bytes(json.clone()),
+            wall_ns(time),
+        );
     }
     if !scalars.is_empty() {
         write_scalars(
@@ -683,19 +759,20 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
     write_histograms(
         &mut dir,
         histograms,
+        &index.hist_mtimes,
         &markers,
         &options.histograms,
         digits,
         &mut names,
     )?;
     write_graphs(&mut dir, graphs, meta_graphs)?;
-    for ((tag, step), group) in meshes {
+    for ((tag, step), (group, time)) in meshes {
         match group.render() {
             Ok(files) if !files.is_empty() => {
                 let dir = dir.dir("meshes".into()).step_tag(&tag, &mut names);
                 let stem = format!("{step:0digits$}");
                 for (ext, bytes) in files {
-                    dir.step_bytes(&stem, ext, bytes, step);
+                    dir.step_bytes(&stem, ext, bytes, step, time);
                 }
             }
             Ok(_) => {}
@@ -707,7 +784,7 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
         .filter(|asset| asset.tab == "open3d")
         .filter_map(|asset| Some((asset.parts.last()?.as_os_str(), asset.source.len)))
         .collect();
-    for ((tab, plugin, tag, step), json) in fallbacks {
+    for ((tab, plugin, tag, step), (json, time)) in fallbacks {
         let open3d = plugin.as_deref() == Some("Open3D");
         let tab = dir.dir(tab.into());
         let parent = match plugin {
@@ -729,18 +806,18 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
             })
             .flatten();
         if let Some(manifest) = manifest {
-            parent.step_bytes(&stem, "manifest.json", manifest, step);
+            parent.step_bytes(&stem, "manifest.json", manifest, step, time);
         }
-        parent.step_bytes(&stem, "json", json, step);
+        parent.step_bytes(&stem, "json", json, step, time);
     }
     for (tag, files) in embedded {
         let dir = dir.dir("tensors".into()).step_tag(&tag, &mut names);
-        for (mut name, (step, span)) in files {
+        for (mut name, (step, span, time)) in files {
             if matches!(dir.0.get(&name), Some(Entry::File(_))) {
                 let dot = name.rfind('.').expect("embedded file has an extension");
                 name.insert_str(dot, ".embedded");
             }
-            dir.step_file(name, Content::Span(span), true, step);
+            dir.step_file(name, Content::Span(span), true, step, time);
         }
     }
     for asset in assets {
@@ -759,13 +836,21 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
             |name| name::component(name.as_os_str(), &mut names),
         );
         let len = asset.source.len;
-        parent.file(
+        let (secs, nanos) = asset.source.mtime();
+        let modified_ns =
+            if (0..(1_i64 << 33)).contains(&secs) && (0..1_000_000_000).contains(&nanos) {
+                secs as u64 * 1_000_000_000 + nanos as u64
+            } else {
+                0
+            };
+        parent.timed_file(
             name,
             Content::Span(Span {
                 source: Arc::new(asset.source),
                 offset: 0,
                 len,
             }),
+            modified_ns,
         );
     }
     dir.file(
@@ -790,32 +875,37 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
     Ok(dir)
 }
 
-fn write_graphs(dir: &mut Dir, graphs: Vec<Span>, meta: Vec<Span>) -> io::Result<()> {
+fn write_graphs(dir: &mut Dir, graphs: Graphs, meta: Graphs) -> io::Result<()> {
     if graphs.is_empty() && meta.is_empty() {
         return Ok(());
     }
     let dir = dir.dir("graphs".into());
-    if let Some(span) = meta
+    if let Some((span, time)) = meta
         .last()
-        .filter(|span| graphs.is_empty() && span.len <= graph_proto::MAX_BYTES as u64)
+        .filter(|(span, _)| graphs.is_empty() && span.len <= graph_proto::MAX_BYTES as u64)
     {
         let mut data = vec![0; span.len as usize];
         span.source.read(&mut data, span.offset)?;
         if let Some(graph) = graph_proto::graph_from_meta(&data) {
-            dir.file(
+            dir.timed_file(
                 "graph.pb".into(),
                 Content::Derived(span.source.clone(), Arc::new(graph)),
+                wall_ns(*time),
             );
         }
     }
     for (stem, mut files) in [("graph", graphs), ("meta_graph", meta)] {
         if let Some(latest) = files.pop() {
             if !files.is_empty() {
-                for (i, span) in files.into_iter().chain([latest.clone()]).enumerate() {
-                    dir.file(format!("{stem}_{i}.pb"), Content::Span(span));
+                for (i, (span, time)) in files.into_iter().chain([latest.clone()]).enumerate() {
+                    dir.timed_file(format!("{stem}_{i}.pb"), Content::Span(span), wall_ns(time));
                 }
             }
-            dir.file(format!("{stem}.pb"), Content::Span(latest));
+            dir.timed_file(
+                format!("{stem}.pb"),
+                Content::Span(latest.0),
+                wall_ns(latest.1),
+            );
         }
     }
     Ok(())
@@ -896,7 +986,7 @@ fn index_shard(
                             } else {
                                 &mut index.graphs
                             };
-                            files.push(Span::payload(source, &frame, data));
+                            files.push((Span::payload(source, &frame, data), time));
                         }
                         Item::GraphSummary {
                             kind,
@@ -919,10 +1009,10 @@ fn index_shard(
                                 format!("{}_v{value_ordinal}.{native}", stem())
                             };
                             let span = Span::payload(source, &frame, data);
-                            dir.step_file(native_name, Content::Span(span), true, step);
+                            dir.step_file(native_name, Content::Span(span), true, step, time);
                             for (ext, bytes) in [(graph_ext, graph), ("run_metadata.pbtxt", profile)] {
                                 if let Some(bytes) = bytes {
-                                    dir.step_file(format!("{}.{ext}", stem()), Content::Derived(source.clone(), Arc::new(bytes)), true, step);
+                                    dir.step_file(format!("{}.{ext}", stem()), Content::Derived(source.clone(), Arc::new(bytes)), true, step, time);
                                 }
                             }
                         }
@@ -981,13 +1071,14 @@ fn index_shard(
                                 } else {
                                     index.embedded.entry(tag.to_owned()).or_default()
                                 };
-                                files.insert(name, (step, span));
+                                files.insert(name, (step, span, time));
                             } else {
                                 index.dir.dir(tab.into()).step_tag(tag, &mut index.names).step_file(
                                     name,
                                     Content::Span(span),
                                     true,
                                     step,
+                                    time,
                                 );
                             }
                         }
@@ -1005,14 +1096,24 @@ fn index_shard(
                                 index.histograms.entry(tag.to_owned()).or_default()
                             };
                             steps.entry(step).or_default().push(observation);
+                            let shards = index.hist_mtimes.entry(tag.to_owned()).or_default();
+                            match shards.get_mut(&shard_id) {
+                                Some((min_step, latest)) => {
+                                    *min_step = (*min_step).min(step);
+                                    *latest = time;
+                                }
+                                None => {
+                                    shards.insert(shard_id, (step, time));
+                                }
+                            }
                         }
                         Item::PrCurve { tag, array } if supported_tag(tag) => {
                             let dir = index.dir.dir("pr_curves".into()).step_tag(tag, &mut index.names);
                             for (format, bytes) in pr_curve::render(&array)? {
-                                dir.step_bytes(stem(), format.ext(), bytes, step);
+                                dir.step_bytes(stem(), format.ext(), bytes, step, time);
                             }
                             if options.pr_curve_npy {
-                                dir.step_bytes(stem(), "npy", array.npy()?, step);
+                                dir.step_bytes(stem(), "npy", array.npy()?, step, time);
                             }
                         }
                         Item::Tensor { tag, array } if supported_tag(tag) => {
@@ -1026,7 +1127,7 @@ fn index_shard(
                             };
                             let dir = index.dir.dir("tensors".into()).step_tag(tag, &mut index.names);
                             if let Some(json) = json {
-                                dir.step_bytes(stem(), "json", json, step);
+                                dir.step_bytes(stem(), "json", json, step, time);
                             } else {
                                 eprintln!("tboardfs-rust: tensor {tag:?} at step {step} exceeds the nested JSON array limit");
                             }
@@ -1035,6 +1136,7 @@ fn index_shard(
                                 Content::Npy(Box::new(Npy { header: Arc::new(header), body })),
                                 true,
                                 step,
+                                time,
                             );
                         }
                         Item::Strings { tag, kind, array } if supported_tag(tag) => {
@@ -1047,10 +1149,10 @@ fn index_shard(
                             match kind {
                                 TextKind::PrCurve => {
                                     for (format, bytes) in pr_curve::render_strings(&array)? {
-                                        dir.step_bytes(stem(), format.ext(), bytes, step);
+                                        dir.step_bytes(stem(), format.ext(), bytes, step, time);
                                     }
                                     if options.pr_curve_npy {
-                                        dir.step_bytes(stem(), "npy", array.npy()?, step);
+                                        dir.step_bytes(stem(), "npy", array.npy()?, step, time);
                                     }
                                 }
                                 TextKind::Text | TextKind::Tensor => {
@@ -1062,28 +1164,32 @@ fn index_shard(
                                             |i| Cell::Text(array.cell(i)),
                                         )?;
                                         if let Some(json) = json {
-                                            dir.step_bytes(stem(), "json", json, step);
+                                            dir.step_bytes(stem(), "json", json, step, time);
                                         }
                                     }
                                     if matches!(kind, TextKind::Text) {
-                                        dir.step_bytes(stem(), "txt", array.markdown(), step);
+                                        dir.step_bytes(stem(), "txt", array.markdown(), step, time);
                                     } else {
-                                        dir.step_bytes(stem(), "npy", array.npy()?, step);
+                                        dir.step_bytes(stem(), "npy", array.npy()?, step, time);
                                     }
                                 }
                             }
                         }
                         Item::Mesh { tag, part, array } if supported_tag(&tag) => {
-                            Arc::make_mut(index.meshes.entry((tag, step)).or_default())
-                                .push(part, array.into_owned());
+                            let (group, modified) = index
+                                .meshes
+                                .entry((tag, step))
+                                .or_insert_with(|| (Arc::default(), time));
+                            *modified = newer(*modified, time);
+                            Arc::make_mut(group).push(part, array.into_owned());
                         }
-                        Item::Hparams(content) => index.hparams.add(step, content.as_ref()),
-                        Item::Layout(layout) => index.layout(step, layout),
+                        Item::Hparams(content) => index.hparams.add(step, time, content.as_ref()),
+                        Item::Layout(layout) => index.layout(step, layout, time),
                         Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
                             let tab = event::plugin_tab(&plugin);
                             let plugin = (tab == "plugins")
                                 .then(|| plugin.into_owned());
-                            index.fallbacks.insert((tab, plugin, tag.to_owned(), step), json);
+                            index.fallbacks.insert((tab, plugin, tag.to_owned(), step), (json, time));
                         }
                         _ => {}
                     }
@@ -1157,12 +1263,19 @@ fn epochs<'a>(markers: &'a Markers, tag: &str) -> impl Fn(i64) -> Option<i64> + 
 fn write_histograms(
     dir: &mut Dir,
     histograms: Histograms,
+    mtimes: &BTreeMap<String, BTreeMap<usize, (i64, f64)>>,
     markers: &Markers,
     formats: &[Format],
     digits: usize,
     names: &mut name::Map,
 ) -> io::Result<()> {
     for (tag, steps) in histograms {
+        let time = mtimes
+            .get(&tag)
+            .into_iter()
+            .flat_map(|shards| shards.values().map(|(_, time)| *time))
+            .reduce(newer)
+            .unwrap_or(0.0);
         let epoch = epochs(markers, &tag);
         for (step, observations) in steps {
             let stem = format!("{step:0digits$}");
@@ -1177,6 +1290,7 @@ fn write_histograms(
                         Content::Bytes(Arc::new(table::render(&columns, format)?)),
                         false,
                         step,
+                        time,
                     );
                 }
             }
@@ -1239,7 +1353,13 @@ fn write_scalars(
                 path = name::fit(path, OsStr::new(&format!("{leaf}.{ext}")), names);
             }
             parent
-                .store_leaf(path, content, false, projection)
+                .store_leaf(
+                    path,
+                    content,
+                    false,
+                    projection,
+                    wall_ns(rows.modified_time()),
+                )
                 .scalar_tag = Some(tag.clone());
         }
     }

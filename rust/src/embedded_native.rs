@@ -1,6 +1,8 @@
 const HDF_MAGIC: &[u8] = b"\x89HDF\r\n\x1a\n";
 const HEADER_LIMIT: usize = 65_536;
 
+mod safetensor;
+
 pub(crate) fn extension(data: &[u8]) -> Option<&'static str> {
     for (magic, detect, suffix) in SIGNATURES {
         if data.starts_with(magic) {
@@ -12,6 +14,9 @@ pub(crate) fn extension(data: &[u8]) -> Option<&'static str> {
     }
     if hdf(data) {
         return Some("h5");
+    }
+    if safetensor::matches(data) {
+        return Some("safetensors");
     }
     if stl(data) {
         return Some("stl");
@@ -644,5 +649,67 @@ mod tests {
         bzip_file[3] = b'0';
         assert_eq!(extension(&bzip_file), None);
         assert_eq!(extension(b"\xfd7zXZ\0"), None);
+    }
+
+    fn safetensors_file(header: &str, payload: &[u8]) -> Vec<u8> {
+        let mut data = (header.len() as u64).to_le_bytes().to_vec();
+        data.extend_from_slice(header.as_bytes());
+        data.extend_from_slice(payload);
+        data
+    }
+
+    #[test]
+    fn safetensors_requires_bounded_unambiguous_header_and_complete_layout() {
+        let valid = safetensors_file(
+            r#"{"weight":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#,
+            &[0; 8],
+        );
+        assert_eq!(extension(&valid), Some("safetensors"));
+
+        let duplicate_tensor_key = safetensors_file(
+            r#"{"weight":{"dtype":"U8","dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            &[0],
+        );
+        assert_eq!(extension(&duplicate_tensor_key), None);
+        let duplicate_metadata_key = safetensors_file(
+            r#"{"__metadata__":{"format":"a","format":"b"},"weight":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+            &[0],
+        );
+        assert_eq!(extension(&duplicate_metadata_key), None);
+
+        let mut oversized = vec![b' '; 8 + 65_537];
+        oversized[..8].copy_from_slice(&65_537_u64.to_le_bytes());
+        oversized[8] = b'{';
+        assert_eq!(extension(&oversized), None);
+
+        let gap = safetensors_file(
+            r#"{"weight":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+            &[0, 0],
+        );
+        assert_eq!(extension(&gap), None);
+        let wrong_shape = safetensors_file(
+            r#"{"weight":{"dtype":"U16","shape":[2],"data_offsets":[0,3]}}"#,
+            &[0; 3],
+        );
+        assert_eq!(extension(&wrong_shape), None);
+        let empty_tensor = safetensors_file(
+            r#"{"weight":{"dtype":"F32","shape":[0,5],"data_offsets":[0,0]}}"#,
+            &[],
+        );
+        assert_eq!(extension(&empty_tensor), Some("safetensors"));
+    }
+
+    #[test]
+    fn safetensors_rejects_excessive_rank_and_shape_overflow() {
+        let mut dimensions = "0,".repeat(64);
+        dimensions.push('0');
+        let rank =
+            format!(r#"{{"x":{{"dtype":"U8","shape":[{dimensions}],"data_offsets":[0,0]}}}}"#);
+        assert_eq!(extension(&safetensors_file(&rank, &[])), None);
+        let overflow = safetensors_file(
+            r#"{"x":{"dtype":"U8","shape":[9223372036854775807,2],"data_offsets":[0,0]}}"#,
+            &[],
+        );
+        assert_eq!(extension(&overflow), None);
     }
 }

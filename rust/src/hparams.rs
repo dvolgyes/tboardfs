@@ -9,6 +9,7 @@ type Session<'a> = (Option<&'a Value>, Option<&'a Value>);
 #[derive(Clone)]
 struct Record {
     step: i64,
+    time: f64,
     cost: usize,
     value: Option<(u32, Arc<Value>)>,
 }
@@ -20,7 +21,7 @@ pub(crate) struct Hparams {
 }
 
 impl Hparams {
-    pub(crate) fn add(&mut self, step: i64, content: &[u8]) {
+    pub(crate) fn add(&mut self, step: i64, time: f64, content: &[u8]) {
         let size = content.len().saturating_add(64);
         let Some(cost) = self
             .cost
@@ -34,10 +35,19 @@ impl Hparams {
         };
         self.records.push(Record {
             step,
+            time,
             cost: size,
             value: record.map(|(tag, value)| (tag, Arc::new(value))),
         });
         self.cost = cost;
+    }
+
+    pub(crate) fn modified_time(&self) -> f64 {
+        self.records
+            .iter()
+            .map(|record| record.time)
+            .reduce(|old, time| if time > old { time } else { old })
+            .unwrap_or(0.0)
     }
 
     pub(crate) fn purge(&mut self, step: i64) {

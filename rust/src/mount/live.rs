@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use fuser::{Errno, INodeNo};
 use rayon::ThreadPool;
@@ -104,6 +104,10 @@ impl Local {
             checked: now,
             dirty: false,
         }
+    }
+
+    pub(super) fn cold(&self) -> bool {
+        self.index.is_none() && !self.shards.is_empty()
     }
 
     pub(super) fn raw_name(&self) -> &std::ffi::OsStr {
@@ -242,12 +246,6 @@ impl State {
         if !local.dirty && (!scanned || local.shards.is_empty()) {
             return Ok(());
         }
-        let time = local
-            .shards
-            .iter()
-            .map(|shard| shard.modified)
-            .max()
-            .unwrap_or(UNIX_EPOCH);
         let dir = if local.shards.is_empty() {
             local.index = None;
             Some(Dir::default())
@@ -265,7 +263,7 @@ impl State {
         };
         local.dirty = false;
         if let Some(dir) = dir {
-            self.tree.publish(ino, dir, time);
+            self.tree.publish(ino, dir);
         }
         Ok(())
     }

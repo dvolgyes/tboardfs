@@ -109,7 +109,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Legacy audio summaries and TensorFlow 2 clip tensors expose the original audio bytes under `audio/`.
 - Ordinary numeric and string tensors expose JSON and NPY with their shape and dtype.
 - Text summaries expose the original decoded text or a Markdown preview, with a JSON companion for tables.
-- Recognized files embedded in tensor values retain their original bytes under `tensors/`.
+- Recognized files embedded in tensor values retain their original bytes under `tensors/`. These include SafeTensors and
+  validated Word, Excel, PowerPoint, and OpenDocument ZIP packages.
 - Embedded files use an `.embedded` suffix before the extension when a generated tensor view has the same name.
 - TensorFlow 1 graph and meta-graph exports keep the original protobuf bytes.
 - If there is no written graph, `graphs/graph.pb` comes from the newest meta-graph if it is readable and within the
@@ -128,6 +129,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
   frames and graphs remain available.
 - Use `--raw` to expose exact TFRecord frames, including records with no typed export.
 - Use `--step-digits` to set the minimum width of per-step file names, not raw TFRecord offsets.
+- Event-backed files use the producer timestamps, and sidecar files use their source modification times. Generated
+  reports and raw TFRecord paths use the Unix epoch.
 - Virtual paths escape reserved characters and shorten long names. The mount lists the original names in
   `.tboardfs-names.json`. A source folder gets a `~2` suffix only when its name conflicts with an existing entry.
 - The mount starts indexing the newest run in a background thread and uses four parser workers by default
@@ -135,7 +138,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Every directory that directly contains event files exposes `llms.txt` and `catalog.json`. Runs with a visible epoch
   view also expose `epochs.json` and `epochs.tsv`.
 - The mount exposes HParams YAML, profile and projector files, and direct Open3D `.msgpack` assets when available.
-  Open3D version 14 manifests identify geometry byte ranges and earlier step references.
+  Open3D version 14 manifests identify geometry byte ranges and earlier step references. Profile and projector files
+  under a group without event files belong to the enclosing run.
 - The mount follows source symlinks across filesystems, but does not follow links back into its own mount. Projector
   text references and Open3D assets cannot follow symlinks below the run directory.
 - Access checks known logfiles in the active run every 120 seconds and scans it and its direct parent for new sources

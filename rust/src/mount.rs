@@ -36,6 +36,13 @@ impl Mount {
         state.touch(ino, &self.indexer)
     }
 
+    fn entry_ttl(&self, node: &Node) -> Duration {
+        match &node.data {
+            Data::Dir(dir) if dir.local.as_deref().is_some_and(live::Local::cold) => Duration::ZERO,
+            _ => self.ttl,
+        }
+    }
+
     fn attr(&self, ino: INodeNo, node: &Node) -> FileAttr {
         let (size, perm, nlink) = match &node.data {
             Data::Dir(_) => (0, 0o555, 2),
@@ -171,12 +178,17 @@ impl Filesystem for Mount {
                 _ => node.folder()?.child(name).ok_or(Errno::ENOENT)?,
             };
             let node = state.tree.get(ino)?;
-            Ok((ino, self.attr(ino, node), node.generation))
+            Ok((
+                ino,
+                self.attr(ino, node),
+                node.generation,
+                self.entry_ttl(node),
+            ))
         });
         match result {
-            Ok((ino, attr, generation)) => {
+            Ok((ino, attr, generation, ttl)) => {
                 state.tree.lookup(ino);
-                reply.entry(&self.ttl, &attr, generation);
+                reply.entry(&ttl, &attr, generation);
             }
             Err(err) => reply.error(err),
         }
@@ -190,7 +202,7 @@ impl Filesystem for Mount {
         if handle.is_some() {
             let state = self.state.lock().unwrap();
             match state.tree.get(ino) {
-                Ok(node) => reply.attr(&self.ttl, &self.attr(ino, node)),
+                Ok(node) => reply.attr(&self.entry_ttl(node), &self.attr(ino, node)),
                 Err(err) => reply.error(err),
             }
             return;
@@ -200,7 +212,7 @@ impl Filesystem for Mount {
             .touch(&mut state, ino)
             .and_then(|()| state.tree.visible(ino));
         match result {
-            Ok(node) => reply.attr(&self.ttl, &self.attr(ino, node)),
+            Ok(node) => reply.attr(&self.entry_ttl(node), &self.attr(ino, node)),
             Err(err) => reply.error(err),
         }
     }
@@ -257,7 +269,7 @@ impl Filesystem for Mount {
                 target,
                 next,
                 name,
-                &self.ttl,
+                &self.entry_ttl(node),
                 &self.attr(target, node),
                 node.generation,
             )

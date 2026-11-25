@@ -70,15 +70,36 @@ fn visit<'a>(
             }
             Entry::File(file) => match std::mem::take(&mut file.projection) {
                 Projection::None => {}
-                Projection::Whole(id) => insert(groups, id, path, name, share(&mut file.content)),
+                Projection::Whole(id) => insert(
+                    groups,
+                    id,
+                    path,
+                    name,
+                    share(&mut file.content),
+                    file.modified_ns,
+                ),
                 Projection::Step(step) => {
                     if let Some(id) = epoch.as_ref().and_then(|epoch| epoch(step)) {
-                        insert(groups, id, path, name, share(&mut file.content));
+                        insert(
+                            groups,
+                            id,
+                            path,
+                            name,
+                            share(&mut file.content),
+                            file.modified_ns,
+                        );
                     }
                 }
                 Projection::Slices(slices) => {
                     for (id, bytes) in slices.into_vec() {
-                        insert(groups, id, path, name, Content::Bytes(Arc::new(bytes)));
+                        insert(
+                            groups,
+                            id,
+                            path,
+                            name,
+                            Content::Bytes(Arc::new(bytes)),
+                            file.modified_ns,
+                        );
                     }
                 }
             },
@@ -86,16 +107,30 @@ fn visit<'a>(
     }
 }
 
-fn insert(groups: &mut BTreeMap<i64, Dir>, id: i64, path: &[&str], name: &str, content: Content) {
-    insert_file(groups.entry(id).or_default(), path, name, content);
+fn insert(
+    groups: &mut BTreeMap<i64, Dir>,
+    id: i64,
+    path: &[&str],
+    name: &str,
+    content: Content,
+    modified_ns: u64,
+) {
+    insert_file(
+        groups.entry(id).or_default(),
+        path,
+        name,
+        content,
+        modified_ns,
+    );
 }
 
-fn insert_file(dir: &mut Dir, path: &[&str], name: &str, content: Content) {
+fn insert_file(dir: &mut Dir, path: &[&str], name: &str, content: Content, modified_ns: u64) {
     let Some((part, rest)) = path.split_first() else {
         dir.0.insert(
             name.into(),
             Entry::File(Leaf {
                 content,
+                modified_ns,
                 projection: Projection::None,
                 scalar_tag: None,
             }),
@@ -107,20 +142,16 @@ fn insert_file(dir: &mut Dir, path: &[&str], name: &str, content: Content) {
         Some(Entry::File(_)) => unreachable!("canonical directory in epoch projection"),
         None => dir.dir((*part).into()),
     };
-    insert_file(child, rest, name, content);
+    insert_file(child, rest, name, content, modified_ns);
 }
 
 fn share(content: &mut Content) -> Content {
     match content {
-        Content::Span(span) => Content::Span(span.clone()),
-        Content::Shared(shared) => Content::Shared(shared.clone()),
-        _ => {
-            let data = Arc::new(std::mem::replace(
-                content,
-                Content::Bytes(Arc::new(Vec::new())),
-            ));
+        Content::Npy(_) => {
+            let data = Arc::new(std::mem::replace(content, Content::Static(&[])));
             *content = Content::Shared(data.clone());
             Content::Shared(data)
         }
+        _ => content.clone(),
     }
 }
