@@ -1,14 +1,20 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12,<3.14"
-# dependencies = ["tensorboard==2.21.0", "rasterio==1.5.2", "numpy==2.4.6"]
+# dependencies = [
+#   "tensorboard==2.21.0", "rasterio==1.5.2", "numpy==2.4.6",
+#   "geopandas==1.2.0", "pyogrio==0.13.0",
+# ]
 # ///
-"""Generate tiny real GeoTIFFs inside TensorBoard image summaries."""
+"""Embed GeoTIFF rasters and GeoPackage sample points in TensorBoard events."""
 
 import argparse
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+import geopandas as gpd
 import numpy as np
+from pyogrio import get_gdal_config_option, set_gdal_config_options
 from rasterio.io import MemoryFile
 from rasterio.transform import from_origin
 from tensorboard.compat.proto import event_pb2, summary_pb2, types_pb2
@@ -16,7 +22,9 @@ from tensorboard.plugins.image import metadata
 from tensorboard.summary.writer.record_writer import RecordWriter
 
 WIDTH, HEIGHT = 3, 2
+EPSG = 32633
 TRANSFORM = from_origin(500_000, 4_650_000, 30, 30)
+ELEVATION = ((11, 22, 33), (44, 55, 66))
 
 
 class _GeoTiff:
@@ -25,7 +33,7 @@ class _GeoTiff:
     @staticmethod
     def payload(bigtiff: bool) -> bytes:
         """Reopen the encoded raster to verify its pixels and coordinates."""
-        pixels = np.array([[11, 22, 33], [44, 55, 66]], dtype=np.uint16)
+        pixels = np.array(ELEVATION, dtype=np.uint16)
         with MemoryFile() as memory:
             with memory.open(
                 driver="GTiff",
@@ -33,7 +41,7 @@ class _GeoTiff:
                 height=HEIGHT,
                 count=1,
                 dtype="uint16",
-                crs="EPSG:32633",
+                crs=f"EPSG:{EPSG}",
                 transform=TRANSFORM,
                 compress="none",
                 endianness="LITTLE",
@@ -48,7 +56,7 @@ class _GeoTiff:
                 or dataset.height != HEIGHT
             ):
                 raise ValueError("Rasterio did not reopen expected GeoTIFF dimensions")
-            if dataset.crs.to_epsg() != 32633 or dataset.transform != TRANSFORM:
+            if dataset.crs.to_epsg() != EPSG or dataset.transform != TRANSFORM:
                 raise ValueError(
                     "Rasterio did not reopen expected GeoTIFF georeferencing"
                 )
@@ -75,6 +83,43 @@ class _GeoTiff:
         )
 
 
+def _geopackage() -> bytes:
+    """Encode sample points at the centers of two raster cells."""
+    cells = ((0, 0), (1, 1))
+    x, y = zip(*(TRANSFORM * (col + 0.5, row + 0.5) for row, col in cells), strict=True)
+    samples = gpd.GeoDataFrame(
+        {"elevation_m": [ELEVATION[row][col] for row, col in cells]},
+        geometry=gpd.points_from_xy(x, y),
+        crs=f"EPSG:{EPSG}",
+    )
+    layer = "elevation_samples"
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / f"{layer}.gpkg"
+        option = "OGR_CURRENT_DATE"
+        previous = get_gdal_config_option(option)
+        set_gdal_config_options({option: "1970-01-01T00:00:00.000Z"})
+        try:
+            samples.to_file(
+                path, layer=layer, driver="GPKG", engine="pyogrio", index=False
+            )
+        finally:
+            set_gdal_config_options({option: previous})
+        reopened = gpd.read_file(path, layer=layer, engine="pyogrio")
+        if reopened.crs != samples.crs or not reopened.equals(samples):
+            raise ValueError("GeoPackage did not preserve the sample points and CRS")
+        return path.read_bytes()
+
+
+def _add_artifact(summary: summary_pb2.Summary, name: str, data: bytes) -> None:
+    """Store one opaque file outside TensorBoard's built-in dashboards."""
+    value = summary.value.add(tag=f"artifacts/{name}")
+    value.metadata.plugin_data.plugin_name = "run_artifacts"
+    value.metadata.data_class = summary_pb2.DATA_CLASS_BLOB_SEQUENCE
+    value.tensor.dtype = types_pb2.DT_STRING
+    value.tensor.tensor_shape.dim.add(size=1)
+    value.tensor.string_val.append(data)
+
+
 def main() -> None:
     """Write one reproducible event file into a new or empty directory."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -85,7 +130,11 @@ def main() -> None:
     output.mkdir(parents=True, exist_ok=True)
     summary = summary_pb2.Summary()
     for flavor, big in (("classic", False), ("bigtiff", True)):
-        _GeoTiff.add_images(summary, flavor, _GeoTiff.payload(big))
+        data = _GeoTiff.payload(big)
+        _GeoTiff.add_images(summary, flavor, data)
+        if not big:
+            _add_artifact(summary, "elevation.tiff", data)
+    _add_artifact(summary, "elevation-samples.gpkg", _geopackage())
     destination = output / "events.out.tfevents.geotiff"
     with destination.open("xb") as handle:
         writer = RecordWriter(handle)

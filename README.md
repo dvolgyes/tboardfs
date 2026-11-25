@@ -435,6 +435,17 @@ External world files, `.aux.xml` files and `.ovr` files are not part of the enco
 
 Repeated values with the same tag retain their own payloads even when a writer omits repeated plugin metadata.
 
+#### Geospatial fixture
+
+Run `uv run --script scripts/generate_geotiff_cases.py -o /path/to/new-directory` to generate one event file.
+
+- The classic GeoTIFF and BigTIFF images use EPSG:32633, 30 m pixels, and an upper-left corner at easting 500,000 m and
+  northing 4,650,000 m.
+- The `run_artifacts` plugin stores the classic GeoTIFF and a GeoPackage layer with elevation samples at two pixel
+  centers.
+- TBoardFS exports both attachments under `tensors/artifacts/`.
+- TBoardFS gives the GeoPackage payload a `.sqlite` suffix; use `.gpkg` when saving the file for GIS tools.
+
 ### Text
 
 A text summary with one string has a `.txt` preview.

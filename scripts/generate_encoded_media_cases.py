@@ -52,7 +52,10 @@ EXTENDED_SOURCES = (
     ("rasters/moving-scenes", ("*",)),
     ("audio-variants/audio-variants", ("*",)),
     ("av-clips/av-clips", ("*",)),
-    ("geotiff/geotiff", ("*",)),
+    (
+        "geotiff/geotiff",
+        ("classic-legacy", "classic-tensor", "bigtiff-legacy", "bigtiff-tensor"),
+    ),
     ("heic/heic", ("*",)),
     ("wave64/wave64", ("*",)),
     ("native-media/native-media", ("*",)),
