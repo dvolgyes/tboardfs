@@ -6,6 +6,9 @@ use quick_protobuf::{BytesReader, Error, Result};
 
 use crate::text::Strings;
 
+#[path = "tensor_fallback.rs"]
+mod fallback;
+
 const MAX_ITEMS: usize = 65_536;
 const MAX_GROUP_DEPTH: u8 = 16;
 const DT_STRING: u32 = 7;
@@ -49,6 +52,11 @@ pub(crate) enum Item<'a> {
         tag: &'a str,
         kind: TextKind,
         array: Strings<'a>,
+    },
+    Fallback {
+        tag: &'a str,
+        plugin: &'a str,
+        json: Vec<u8>,
     },
 }
 
@@ -389,6 +397,7 @@ fn value<'a>(
     let mut wire = Wire::new(data);
     let mut name = "";
     let mut plugin = "";
+    let mut plugin_content = &[][..];
     let mut active = Value::Other;
     let mut tensor = Tensor::default();
     let mut tensor_fields = &[][..];
@@ -440,10 +449,11 @@ fn value<'a>(
                 tensor.read(wire.bytes()?)?;
                 active = Value::Tensor;
             }
-            74 => read_metadata(wire.bytes()?, &mut plugin)?,
+            74 => read_metadata(wire.bytes()?, &mut plugin, &mut plugin_content)?,
             tag => wire.skip(tag, 0)?,
         }
     }
+    let before = items.len();
     match active {
         Value::Scalar(value) => {
             reserve_items(items, 1)?;
@@ -469,9 +479,11 @@ fn value<'a>(
                     .then_some(Media::Image)
             });
             if let Some(kind) = kind {
-                tensor.media(tensor_fields, kind, name, ordinal, items)?;
+                if tensor.media(tensor_fields, kind, name, ordinal, items)? {
+                    return Ok(());
+                }
             } else if let Some(kind) = match plugin {
-                name if name.eq_ignore_ascii_case("tensors") => Some(TextKind::Tensor),
+                name if tensor_plugin(name) => Some(TextKind::Tensor),
                 name if name.eq_ignore_ascii_case("pr_curve")
                     || name.eq_ignore_ascii_case("pr_curves") =>
                 {
@@ -529,7 +541,7 @@ fn value<'a>(
                 items.push(Item::PrCurve { tag: name, array });
             }
         }
-        Value::Tensor if plugin.is_empty() || plugin.eq_ignore_ascii_case("tensors") => {
+        Value::Tensor if plugin.is_empty() || tensor_plugin(plugin) => {
             if let Some(value) = plugin.is_empty().then(|| tensor.number(true)).flatten() {
                 reserve_items(items, 1)?;
                 items.push(Item::Scalar { tag: name, value });
@@ -540,7 +552,38 @@ fn value<'a>(
         }
         _ => {}
     }
+    if items.len() == before {
+        let has_tensor = matches!(active, Value::Tensor);
+        let plugin = match plugin {
+            "" if has_tensor && tensor.dtype != DT_STRING => "tensors",
+            "" if has_tensor && tensor.strings != 0 => "text",
+            "" => return Ok(()),
+            plugin => plugin,
+        };
+        if let Some(json) = fallback::render(
+            tensor_fields,
+            name,
+            plugin,
+            plugin_content,
+            has_tensor,
+            *generated_budget,
+        )? {
+            *generated_budget -= json.len();
+            reserve_items(items, 1)?;
+            items.push(Item::Fallback {
+                tag: name,
+                plugin,
+                json,
+            });
+        } else {
+            eprintln!("tboardfs-rust: packed tensor {name:?} exceeds the event export limit");
+        }
+    }
     Ok(())
+}
+
+fn tensor_plugin(plugin: &str) -> bool {
+    plugin.eq_ignore_ascii_case("tensors") || plugin.eq_ignore_ascii_case("tensor")
 }
 
 fn encoded_blob(data: &[u8]) -> Result<Option<&[u8]>> {
@@ -556,17 +599,17 @@ fn encoded_blob(data: &[u8]) -> Result<Option<&[u8]>> {
     Ok(image)
 }
 
-fn read_metadata<'a>(data: &'a [u8], plugin: &mut &'a str) -> Result<()> {
+fn read_metadata<'a>(data: &'a [u8], plugin: &mut &'a str, content: &mut &'a [u8]) -> Result<()> {
     let mut wire = Wire::new(data);
     while let Some(tag) = wire.next()? {
         match tag {
             10 => {
                 let mut fields = Wire::new(wire.bytes()?);
                 while let Some(field) = fields.next()? {
-                    if field == 10 {
-                        *plugin = fields.string()?;
-                    } else {
-                        fields.skip(field, 0)?;
+                    match field {
+                        10 => *plugin = fields.string()?,
+                        18 => *content = fields.bytes()?,
+                        _ => fields.skip(field, 0)?,
                     }
                 }
             }
@@ -1222,7 +1265,7 @@ impl<'a> Tensor<'a> {
         name: &'a str,
         ordinal: usize,
         items: &mut Vec<Item<'a>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let vector = !self.shape.unknown_rank
             && self.shape.rank == 1
             && self.shape.first == self.strings as u64;
@@ -1240,14 +1283,14 @@ impl<'a> Tensor<'a> {
             Media::Video if !self.content.is_empty() => {
                 reserve_items(items, 1)?;
                 items.push(media_item(kind, name, self.content, None, ordinal));
-                return Ok(());
+                return Ok(true);
             }
             Media::Video => (0, 1),
-            _ => return Ok(()),
+            _ => return Ok(false),
         };
         let total = (self.strings - skip) / stride;
         if total == 0 {
-            return Ok(());
+            return Ok(kind != Media::Video);
         }
         reserve_items(items, total)?;
         let mut values = Wire::new(fields);
@@ -1271,7 +1314,7 @@ impl<'a> Tensor<'a> {
                 index += 1;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1458,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_tensor_from_unrelated_plugin() {
+    fn retains_tensor_from_unrelated_plugin_as_fallback() {
         let tensor = [8, 1, 45, 0, 0, 128, 63];
         let metadata = bytes_field(1, &bytes_field(1, b"my_plugin"));
         let mut value = bytes_field(1, b"plugin/value");
@@ -1466,7 +1509,15 @@ mod tests {
         value.extend(bytes_field(9, &metadata));
         let data = scalar_event(&value);
         let event = decode(&data).unwrap();
-        assert!(event.items.is_empty());
+        let [Item::Fallback { tag, plugin, json }] = event.items.as_slice() else {
+            panic!("expected packed plugin record");
+        };
+        assert_eq!((*tag, *plugin), ("plugin/value", "my_plugin"));
+        assert!(
+            std::str::from_utf8(json)
+                .unwrap()
+                .contains(r#""values":{"5":[1.0]}"#)
+        );
         assert!(event.has_values);
     }
 
@@ -1589,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_tf2_audio_with_unrepresentable_shape() {
+    fn retains_tf2_audio_with_unrepresentable_shape_as_fallback() {
         let shape = [bytes_field(2, &[8, 1]), bytes_field(2, &[8, 3])].concat();
         let mut tensor = vec![8, DT_STRING as u8];
         tensor.extend(bytes_field(2, &shape));
@@ -1601,7 +1652,13 @@ mod tests {
         value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, b"audio"))));
         let data = scalar_event(&value);
         let event = decode(&data).unwrap();
-        assert!(event.items.is_empty());
+        assert!(matches!(
+            event.items.as_slice(),
+            [Item::Fallback {
+                plugin: "audio",
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -1785,7 +1842,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_tf2_histogram_with_oversized_declared_shape() {
+    fn retains_tf2_histogram_with_oversized_declared_shape_as_fallback() {
         let mut dim = vec![8];
         dim.extend(varint(MAX_ITEMS as u64 + 1));
         let shape = [bytes_field(2, &dim), bytes_field(2, &[8, 3])].concat();
@@ -1793,7 +1850,13 @@ mod tests {
         tensor.extend(bytes_field(2, &shape));
         let bytes = scalar_event(&tf2_histogram_value(b"large", &tensor));
         let event = decode(&bytes).unwrap();
-        assert!(event.items.is_empty());
+        assert!(matches!(
+            event.items.as_slice(),
+            [Item::Fallback {
+                plugin: "histograms",
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -1914,7 +1977,13 @@ mod tests {
         tensor.extend(bytes_field(2, &tensor_shape(&[2])));
         tensor.extend(bytes_field(4, &1.0f32.to_le_bytes()));
         let bytes = scalar_event(&pr_curve_value(b"mismatch", &tensor, b"tensors"));
-        assert!(decode(&bytes).unwrap().items.is_empty());
+        assert!(matches!(
+            decode(&bytes).unwrap().items.as_slice(),
+            [Item::Fallback {
+                plugin: "tensors",
+                ..
+            }]
+        ));
     }
 
     #[test]
@@ -1998,7 +2067,7 @@ mod tests {
                 (65_535, [Item::PrCurve { array, .. }]) => {
                     assert_eq!(array.number(0), Number::Uint(65_535));
                 }
-                (65_536, []) => {}
+                (65_536, [Item::Fallback { plugin: "pr_curves", .. }]) => {}
                 _ => panic!("expected only the representable uint16 value"),
             }
         }
@@ -2077,7 +2146,13 @@ mod tests {
         for tensor in [negative, mismatch, zero, broadcast] {
             let bytes = scalar_event(&pr_curve_value(b"bad", &tensor, b"pr_curves"));
             let event = decode(&bytes).unwrap();
-            assert!(event.items.is_empty());
+            assert!(matches!(
+                event.items.as_slice(),
+                [Item::Fallback {
+                    plugin: "pr_curves",
+                    ..
+                }]
+            ));
         }
     }
 

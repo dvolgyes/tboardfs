@@ -179,6 +179,30 @@ fn supported_tag(tag: &str) -> bool {
     tag.len() <= 16 * 1024 && tag.bytes().filter(|&byte| byte == b'/').take(128).count() < 128
 }
 
+fn plugin_tab(plugin: &str) -> &'static str {
+    [
+        ("custom_scalars", "custom_scalars"),
+        ("histograms", "histograms"),
+        ("hparams", "hparams"),
+        ("hparams_keras", "hparams"),
+        ("mesh", "meshes"),
+        ("meshes", "meshes"),
+        ("pr_curve", "pr_curves"),
+        ("pr_curves", "pr_curves"),
+        ("profile", "profile"),
+        ("projector", "projector"),
+        ("scalars", "scalars"),
+        ("tensor", "tensors"),
+        ("tensors", "tensors"),
+        ("text", "text"),
+        ("video", "videos"),
+        ("videos", "videos"),
+    ]
+    .into_iter()
+    .find(|(name, _)| plugin.eq_ignore_ascii_case(name))
+    .map_or("plugins", |(_, tab)| tab)
+}
+
 fn media_ext(data: &[u8]) -> &'static str {
     if let Some(ext) = visual::extension(data) {
         return ext;
@@ -257,12 +281,14 @@ pub(crate) struct Options {
 type Scalars = BTreeMap<String, Vec<Row>>;
 type Histograms = BTreeMap<String, BTreeMap<i64, Vec<Observation>>>;
 type Markers = BTreeMap<String, BTreeMap<i64, Option<i64>>>;
+type Fallbacks = BTreeMap<(&'static str, Option<String>, String, i64), Vec<u8>>;
 
 #[derive(Default)]
 struct Index {
     dir: Dir,
     scalars: Scalars,
     histograms: Histograms,
+    fallbacks: Fallbacks,
 }
 
 pub(crate) fn index(
@@ -281,12 +307,21 @@ pub(crate) fn index(
         mut dir,
         mut scalars,
         histograms,
+        fallbacks,
     } = index;
     let markers = markers(&mut scalars);
     if !scalars.is_empty() {
         write_scalars(dir.dir("scalars".into()), scalars, &markers);
     }
     write_histograms(&mut dir, histograms, &markers, &options.histograms)?;
+    for ((tab, plugin, tag, step), json) in fallbacks {
+        let tab = dir.dir(tab.into());
+        let parent = match plugin {
+            Some(plugin) => tab.dir(plugin),
+            None => tab,
+        };
+        parent.tag(&tag).step_bytes(step, "json", json);
+    }
     Ok(dir)
 }
 
@@ -458,6 +493,11 @@ fn index_shard(
                                     }
                                 }
                             }
+                        }
+                        Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
+                            let tab = plugin_tab(plugin);
+                            let plugin = (tab == "plugins").then(|| part(plugin.as_ref()));
+                            index.fallbacks.insert((tab, plugin, tag.to_owned(), step), json);
                         }
                         _ => {}
                     }
