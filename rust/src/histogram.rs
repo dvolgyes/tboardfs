@@ -3,6 +3,7 @@ use crate::table::Column;
 const BASIS_POINTS: [f64; 9] = [0., 668., 1587., 3085., 5000., 6915., 8413., 9332., 10000.];
 const WIDTH: usize = BASIS_POINTS.len();
 
+#[derive(Clone)]
 pub(crate) struct Observation {
     pub buckets: Vec<[f64; 3]>,
     pub time: f64,

@@ -128,13 +128,18 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Use `--step-digits` to set the minimum width of per-step file names, not raw TFRecord offsets.
 - The mount starts indexing the newest run in a background thread and uses four parser workers by default
   (`--index-workers N`).
-- The mount reads a snapshot of regular event files from the source filesystem and does not follow source symlinks or
-  cross nested mount points.
-- To update the source event files, unmount the filesystem, change the files, and mount it again.
+- Every directory that directly contains event files exposes `llms.txt` and `catalog.json`. Runs with a visible epoch
+  view also expose `epochs.json` and `epochs.tsv`.
+- The mount exposes HParams YAML, profile and projector files, and direct Open3D `.msgpack` assets when available.
+- The mount follows source symlinks across filesystems, but does not follow links back into its own mount. Projector
+  text references and Open3D assets cannot follow symlinks below the run directory.
+- Access checks known logfiles in the active run every 120 seconds and scans it and its direct parent for new sources
+  every 150 seconds. Use `--source-check-seconds` and `--refresh-age-seconds` to change these intervals, or
+  `--refresh-age-seconds inf` to disable rescans.
+- The mount resumes an append after validating the last complete frame. An incomplete tail does not hide the validated
+  prefix. A corrupt frame stops that shard at the last valid frame and produces a diagnostic.
 - Use source and mount paths whose parent directories cannot be changed by untrusted users.
-- The prototype does not provide a disk index, live refresh, or `tboardfs-file`.
-- The prototype requires Linux 5.6 or later and rejects corrupt, incomplete, or oversized TFRecords within the affected
-  run.
+- The prototype requires Linux 5.6 or later and does not provide a disk index or `tboardfs-file`.
 
 On kernels that support `READDIRPLUS`, the Rust mount returns directory names and file attributes together.
 

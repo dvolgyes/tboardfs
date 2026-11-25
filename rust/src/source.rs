@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, HashSet};
+mod resolve;
+
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
 use std::io;
@@ -8,17 +10,22 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, openat2, statat};
+use rustix::fs::{Dir, FileType, Mode, OFlags, ResolveFlags, openat2};
+use rustix::io::Errno;
 
-pub(crate) struct Root(File);
+pub(crate) struct Root {
+    dir: File,
+    resolver: resolve::Resolver,
+}
 
-#[derive(PartialEq, Eq)]
-struct Stamp {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
     dev: u64,
     ino: u64,
     size: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
+    birth: Option<SystemTime>,
 }
 
 impl From<&Metadata> for Stamp {
@@ -29,14 +36,42 @@ impl From<&Metadata> for Stamp {
             size: meta.len(),
             mtime: (meta.mtime(), meta.mtime_nsec()),
             ctime: (meta.ctime(), meta.ctime_nsec()),
+            birth: meta.created().ok(),
         }
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Shard {
     pub path: PathBuf,
     pub modified: SystemTime,
     stamp: Stamp,
+}
+
+impl Shard {
+    fn new(path: PathBuf, meta: &Metadata) -> io::Result<Self> {
+        Ok(Self {
+            path,
+            modified: meta.modified()?,
+            stamp: Stamp::from(meta),
+        })
+    }
+
+    pub fn can_append(&self, next: &Self) -> bool {
+        self.path == next.path
+            && self.stamp.dev == next.stamp.dev
+            && self.stamp.ino == next.stamp.ino
+            && self.stamp.birth == next.stamp.birth
+            && self.stamp.size <= next.stamp.size
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Listing {
+    pub identity: (u64, u64),
+    pub dirs: Vec<PathBuf>,
+    pub events: Vec<Shard>,
+    pub files: Vec<PathBuf>,
 }
 
 pub(crate) struct Source {
@@ -46,101 +81,263 @@ pub(crate) struct Source {
 }
 
 impl Root {
-    pub fn new(path: &Path) -> io::Result<Self> {
+    pub fn new(path: &Path, mountpoint: &Path) -> io::Result<Self> {
         let file = File::from(rustix::fs::open(
             path,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )?);
-        Ok(Self(file))
+        Ok(Self {
+            dir: file,
+            resolver: resolve::Resolver::new(mountpoint)?,
+        })
     }
 
-    fn open(&self, path: &Path, flags: OFlags) -> io::Result<File> {
-        Ok(File::from(openat2(
-            &self.0,
-            path,
-            flags | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-        )?))
+    pub fn mounted(&self, mountpoint: &Path) -> io::Result<()> {
+        self.resolver.mounted(mountpoint)
     }
 
-    pub fn discover(&self) -> io::Result<BTreeMap<PathBuf, Vec<Shard>>> {
-        let mut runs = BTreeMap::new();
-        let mut pending = vec![PathBuf::new()];
-        let mut visited = HashSet::new();
-        while let Some(path) = pending.pop() {
-            let dir = if path.as_os_str().is_empty() {
-                self.0.try_clone()?
+    fn handle(&self, path: &Path) -> io::Result<Option<File>> {
+        let result = open(&self.dir, path, OFlags::PATH).or_else(|err| {
+            if [Errno::LOOP, Errno::XDEV]
+                .iter()
+                .any(|code| err.raw_os_error() == Some(code.raw_os_error()))
+            {
+                self.resolver.open(&self.dir, path)
             } else {
-                match self.open(&path, OFlags::RDONLY | OFlags::DIRECTORY) {
-                    Ok(dir) => dir,
-                    Err(err)
-                        if err.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error()) =>
-                    {
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                }
-            };
-            let meta = dir.metadata()?;
-            if !visited.insert((meta.dev(), meta.ino())) {
+                Err(err)
+            }
+        });
+        match result {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if unavailable(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_dir(&self, path: &Path) -> io::Result<File> {
+        let relative = if path.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            path
+        };
+        match open(&self.dir, relative, OFlags::RDONLY | OFlags::DIRECTORY) {
+            Ok(file) => Ok(file),
+            Err(err) if unavailable(&err) => {
+                let handle = self.handle(relative)?.ok_or(Errno::NOENT)?;
+                Ok(File::from(rustix::fs::open(
+                    fd_path(&handle),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn list(&self, path: &Path) -> io::Result<Listing> {
+        let dir = self.open_dir(path)?;
+        self.list_dir(path, &dir, identity(&dir)?, true)
+    }
+
+    pub fn list_beneath(&self, run: &Path, suffix: &Path) -> io::Result<Listing> {
+        let base = self.open_dir(run)?;
+        let dir = if suffix.as_os_str().is_empty() {
+            base
+        } else {
+            open(&base, suffix, OFlags::RDONLY | OFlags::DIRECTORY)?
+        };
+        self.list_dir(&run.join(suffix), &dir, identity(&dir)?, false)
+    }
+
+    fn list_dir(
+        &self,
+        path: &Path,
+        dir: &File,
+        identity: (u64, u64),
+        follow: bool,
+    ) -> io::Result<Listing> {
+        let mut listing = Listing {
+            identity,
+            ..Listing::default()
+        };
+        for entry in Dir::read_from(dir)? {
+            let entry = entry?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
                 continue;
             }
-            let mut shards = Vec::new();
-            for entry in Dir::read_from(&dir)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let bytes = name.to_bytes();
-                if bytes == b"." || bytes == b".." {
-                    continue;
-                }
-                let kind = match entry.file_type() {
-                    FileType::Unknown => FileType::from_raw_mode(
-                        statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
-                    ),
-                    kind => kind,
-                };
-                let child = path.join(OsStr::from_bytes(bytes));
-                if kind == FileType::Directory {
-                    pending.push(child);
-                } else if kind == FileType::RegularFile && bytes.starts_with(b"events.out.tfevents")
-                {
-                    let meta = self.open(&child, OFlags::PATH)?.metadata()?;
-                    if meta.is_file() {
-                        shards.push(Shard {
-                            path: child,
-                            modified: meta.modified()?,
-                            stamp: Stamp::from(&meta),
-                        });
+            let kind = entry.file_type();
+            if !matches!(
+                kind,
+                FileType::Directory | FileType::RegularFile | FileType::Unknown | FileType::Symlink
+            ) {
+                continue;
+            }
+            let name = Path::new(OsStr::from_bytes(bytes));
+            if kind == FileType::RegularFile && !bytes.starts_with(b"events.out.tfevents") {
+                listing.files.push(path.join(name));
+                continue;
+            }
+            let child = path.join(name);
+            let handle = match open(dir, name, OFlags::PATH) {
+                Ok(file) => Some(file),
+                Err(err) if unavailable(&err) => {
+                    if follow {
+                        self.handle(&child)?
+                    } else {
+                        None
                     }
                 }
-            }
-            if !shards.is_empty() {
-                shards.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-                runs.insert(path, shards);
+                Err(err) => return Err(err),
+            };
+            let Some(handle) = handle else {
+                continue;
+            };
+            let meta = handle.metadata()?;
+            if meta.is_dir() {
+                listing.dirs.push(child);
+            } else if meta.is_file() {
+                if bytes.starts_with(b"events.out.tfevents") {
+                    listing.events.push(Shard::new(child, &meta)?);
+                } else {
+                    listing.files.push(child);
+                }
             }
         }
+        listing.dirs.sort_unstable();
+        listing
+            .events
+            .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        listing.files.sort_unstable();
+        Ok(listing)
+    }
+
+    pub fn discover(&self, folder: &Path) -> io::Result<BTreeMap<PathBuf, Vec<Shard>>> {
+        let mut runs = BTreeMap::new();
+        let mut ancestors = Vec::new();
+        for path in folder.ancestors().skip(1) {
+            let meta = self.open_dir(path)?.metadata()?;
+            ancestors.push((meta.dev(), meta.ino()));
+        }
+        self.discover_dir(folder, &mut ancestors, &mut runs)?;
         Ok(runs)
     }
 
-    pub fn source(&self, shard: &Shard) -> io::Result<Source> {
-        let handle = self.open(&shard.path, OFlags::PATH)?;
+    fn discover_dir(
+        &self,
+        path: &Path,
+        ancestors: &mut Vec<(u64, u64)>,
+        runs: &mut BTreeMap<PathBuf, Vec<Shard>>,
+    ) -> io::Result<()> {
+        let dir = match self.open_dir(path) {
+            Ok(dir) => dir,
+            Err(err) if unavailable(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let identity = identity(&dir)?;
+        if ancestors.contains(&identity) {
+            return Ok(());
+        }
+        let Listing { dirs, events, .. } = self.list_dir(path, &dir, identity, true)?;
+        drop(dir);
+        if !events.is_empty() {
+            runs.insert(path.to_owned(), events);
+        }
+        ancestors.push(identity);
+        for child in dirs {
+            self.discover_dir(&child, ancestors, runs)?;
+        }
+        ancestors.pop();
+        Ok(())
+    }
+
+    fn regular_file(&self, path: &Path) -> io::Result<Option<(File, Metadata)>> {
+        let Some(handle) = self.handle(path)? else {
+            return Ok(None);
+        };
         let meta = handle.metadata()?;
-        let stamp = Stamp::from(&meta);
-        if !meta.is_file() || stamp != shard.stamp {
+        Ok(meta.is_file().then_some((handle, meta)))
+    }
+
+    pub fn restat(&self, path: &Path) -> io::Result<Option<Shard>> {
+        self.regular_file(path)?
+            .map(|(_, meta)| Shard::new(path.to_owned(), &meta))
+            .transpose()
+    }
+
+    pub fn open_file(&self, path: &Path) -> io::Result<Option<Source>> {
+        let Some((handle, meta)) = self.regular_file(path)? else {
+            return Ok(None);
+        };
+        Source::open(&handle, Stamp::from(&meta)).map(Some)
+    }
+
+    pub fn open_file_beneath(&self, run: &Path, suffix: &Path) -> io::Result<Option<Source>> {
+        let base = self.open_dir(run)?;
+        match open(&base, suffix, OFlags::PATH) {
+            Ok(handle) => {
+                let meta = handle.metadata()?;
+                if !meta.is_file() {
+                    return Ok(None);
+                }
+                Source::open(&handle, Stamp::from(&meta)).map(Some)
+            }
+            Err(err) if unavailable(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn source(&self, shard: &Shard) -> io::Result<Source> {
+        let (handle, meta) = self.regular_file(&shard.path)?.ok_or_else(stale)?;
+        if Stamp::from(&meta) != shard.stamp {
             return Err(stale());
         }
-        let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
-        Ok(Source {
-            file,
-            len: stamp.size,
-            stamp,
-        })
+        Source::open(&handle, shard.stamp.clone())
     }
 }
 
+fn identity(dir: &File) -> io::Result<(u64, u64)> {
+    let meta = dir.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn open(dir: &File, path: &Path, flags: OFlags) -> io::Result<File> {
+    Ok(File::from(openat2(
+        dir,
+        path,
+        flags | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+    )?))
+}
+
+fn fd_path(file: &File) -> String {
+    format!("/proc/self/fd/{}", file.as_raw_fd())
+}
+
+fn unavailable(err: &io::Error) -> bool {
+    [Errno::NOENT, Errno::NOTDIR, Errno::LOOP, Errno::XDEV]
+        .iter()
+        .any(|code| err.raw_os_error() == Some(code.raw_os_error()))
+}
+
 impl Source {
+    fn open(handle: &File, stamp: Stamp) -> io::Result<Self> {
+        let file = File::open(fd_path(handle))?;
+        let source = Self {
+            file,
+            len: stamp.size,
+            stamp,
+        };
+        source.check()?;
+        Ok(source)
+    }
+
+    pub fn stamp(&self) -> &Stamp {
+        &self.stamp
+    }
+
     pub fn check(&self) -> io::Result<()> {
         if Stamp::from(&self.file.metadata()?) == self.stamp {
             Ok(())
@@ -157,5 +354,5 @@ impl Source {
 }
 
 fn stale() -> io::Error {
-    io::Error::other("event file changed; remount to index the new source")
+    io::Error::other("source changed during access")
 }

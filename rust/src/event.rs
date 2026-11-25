@@ -236,6 +236,9 @@ impl<'a> Array<'a> {
     pub(crate) fn npy_header(&self) -> io::Result<Vec<u8>> {
         npy_header(self.descr(), &self.shape)
     }
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
 
     pub(crate) fn into_bytes(self) -> Cow<'a, [u8]> {
         self.data
@@ -378,7 +381,7 @@ struct Binding<'a> {
     content: &'a [u8],
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct OwnedBinding {
     plugin: String,
     content: Vec<u8>,
@@ -415,7 +418,7 @@ impl<'a> MetadataHints<'a> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RunMetadata(HashMap<String, OwnedBinding>);
 
 impl RunMetadata {

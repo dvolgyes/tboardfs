@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -18,7 +18,7 @@ use crate::mesh;
 use crate::pr_curve;
 use crate::record;
 use crate::scalar::{self, Dtype, Dtypes, Row};
-use crate::source::{Root, Shard, Source};
+use crate::source::{Root, Shard, Source, Stamp};
 use crate::table::{self, Format};
 use crate::tensor;
 use crate::visual;
@@ -26,12 +26,16 @@ use crate::{embedded_archive, embedded_native};
 use crate::{keras_graph, run_metadata};
 
 mod epoch;
+mod reports;
+mod sidecars;
 
 use epoch::Projection;
 
+#[derive(Clone)]
 pub(crate) enum Content {
-    Bytes(Vec<u8>),
-    Derived(Arc<Source>, Vec<u8>),
+    Bytes(Arc<Vec<u8>>),
+    Derived(Arc<Source>, Arc<Vec<u8>>),
+    Static(&'static [u8]),
     Span(Span),
     Npy(Box<Npy>),
     Shared(Arc<Content>),
@@ -47,7 +51,9 @@ impl Content {
 
     pub fn len(&self) -> u64 {
         match self.base() {
-            Self::Bytes(data) | Self::Derived(_, data) => data.len() as u64,
+            Self::Bytes(data) => data.len() as u64,
+            Self::Derived(_, data) => data.len() as u64,
+            Self::Static(data) => data.len() as u64,
             Self::Span(span) => span.len,
             Self::Npy(file) => file.header.len() as u64 + file.body.len(),
             Self::Shared(_) => unreachable!("resolved content"),
@@ -73,13 +79,15 @@ impl Span {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Npy {
-    pub header: Vec<u8>,
+    pub header: Arc<Vec<u8>>,
     pub body: NpyBody,
 }
 
+#[derive(Clone)]
 pub(crate) enum NpyBody {
-    Bytes(Vec<u8>),
+    Bytes(Arc<Vec<u8>>),
     Span(Span),
 }
 
@@ -91,15 +99,17 @@ impl NpyBody {
         }
     }
 }
-
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Dir(pub BTreeMap<String, Entry>, Option<Box<str>>);
 
+#[derive(Clone)]
 pub(crate) struct Leaf {
     pub content: Content,
     projection: Projection,
+    scalar_tag: Option<Arc<str>>,
 }
 
+#[derive(Clone)]
 pub(crate) enum Entry {
     Dir(Dir),
     File(Leaf),
@@ -171,6 +181,7 @@ impl Dir {
             Entry::File(Leaf {
                 content,
                 projection,
+                scalar_tag: None,
             }),
         );
     }
@@ -180,7 +191,12 @@ impl Dir {
     }
 
     fn step_bytes(&mut self, stem: &str, ext: &str, bytes: Vec<u8>, step: i64) {
-        self.step_file(format!("{stem}.{ext}"), Content::Bytes(bytes), true, step);
+        self.step_file(
+            format!("{stem}.{ext}"),
+            Content::Bytes(Arc::new(bytes)),
+            true,
+            step,
+        );
     }
 }
 
@@ -306,11 +322,11 @@ fn audio_ext(data: &[u8]) -> &'static str {
     }
 }
 
+#[derive(Clone)]
 struct Series {
     rows: Vec<Row>,
     dtypes: Dtypes,
     shard: usize,
-    from: usize,
     shard_dtype: Dtype,
     mixed: bool,
 }
@@ -321,7 +337,6 @@ impl Series {
             rows: vec![row],
             dtypes: Dtypes::default(),
             shard,
-            from: 0,
             shard_dtype: dtype,
             mixed: false,
         }
@@ -331,7 +346,6 @@ impl Series {
         if self.shard != shard {
             self.finish_shard();
             self.shard = shard;
-            self.from = self.rows.len();
             self.shard_dtype = dtype;
             self.mixed = false;
         }
@@ -340,15 +354,11 @@ impl Series {
     }
 
     fn finish_shard(&mut self) {
-        let dtype = if self.mixed {
-            for row in &mut self.rows[self.from..] {
-                row.value = Dtype::F64.cast(row.value);
-            }
+        self.dtypes.add(if self.mixed {
             Dtype::F64
         } else {
             self.shard_dtype
-        };
-        self.dtypes.add(dtype);
+        });
     }
 }
 
@@ -379,7 +389,7 @@ impl Markers {
 
 type Fallbacks = BTreeMap<(&'static str, Option<String>, String, i64), Vec<u8>>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Index {
     dir: Dir,
     scalars: Scalars,
@@ -388,24 +398,180 @@ struct Index {
     embedded: BTreeMap<String, BTreeMap<String, (i64, Span)>>,
     graphs: Vec<Span>,
     meta_graphs: Vec<Span>,
-    meshes: BTreeMap<(String, i64), mesh::Group>,
+    meshes: BTreeMap<(String, i64), Arc<mesh::Group>>,
     hparams: Hparams,
     layout: Option<Vec<u8>>,
     metadata: event::RunMetadata,
 }
-
-pub(crate) fn index(
-    root: &Root,
-    shards: &[Shard],
-    pool: &ThreadPool,
-    options: &Options,
-) -> io::Result<Dir> {
-    let mut index = Index::default();
-    for (ordinal, shard) in shards.iter().enumerate() {
-        index_shard(root, shard, ordinal, pool, options, &mut index).map_err(|err| {
-            io::Error::new(err.kind(), format!("{}: {err}", shard.path.display()))
-        })?;
+fn rebind_source(index: &mut Index, old: &Arc<Source>, new: &Arc<Source>) {
+    fn bind(content: &mut Content, old: &Arc<Source>, new: &Arc<Source>) {
+        match content {
+            Content::Span(span) if Arc::ptr_eq(&span.source, old) => span.source = new.clone(),
+            Content::Derived(source, _) if Arc::ptr_eq(source, old) => *source = new.clone(),
+            Content::Npy(file) => match &mut file.body {
+                NpyBody::Span(span) if Arc::ptr_eq(&span.source, old) => span.source = new.clone(),
+                _ => {}
+            },
+            Content::Shared(content) => {
+                if let Some(content) = Arc::get_mut(content) {
+                    bind(content, old, new);
+                }
+            }
+            _ => {}
+        }
     }
+    fn visit(dir: &mut Dir, old: &Arc<Source>, new: &Arc<Source>) {
+        for entry in dir.0.values_mut() {
+            match entry {
+                Entry::Dir(child) => visit(child, old, new),
+                Entry::File(leaf) => bind(&mut leaf.content, old, new),
+            }
+        }
+    }
+    visit(&mut index.dir, old, new);
+    for files in index.embedded.values_mut() {
+        for (_, span) in files.values_mut() {
+            if Arc::ptr_eq(&span.source, old) {
+                span.source = new.clone();
+            }
+        }
+    }
+    for span in index.graphs.iter_mut().chain(&mut index.meta_graphs) {
+        if Arc::ptr_eq(&span.source, old) {
+            span.source = new.clone();
+        }
+    }
+}
+#[derive(Clone)]
+struct LiveShard {
+    shard: Shard,
+    source: Arc<Source>,
+    checkpoint: Option<record::Checkpoint>,
+    first: Option<f64>,
+}
+
+#[derive(Default)]
+pub(crate) struct LiveIndex {
+    shards: Vec<LiveShard>,
+    index: Index,
+    asset_keys: Vec<(&'static str, Vec<OsString>, Stamp)>,
+    built: bool,
+}
+impl LiveIndex {
+    pub(crate) fn refresh(
+        &mut self,
+        root: &Root,
+        path: &Path,
+        shards: &[Shard],
+        pool: &ThreadPool,
+        options: &Options,
+    ) -> io::Result<Option<Dir>> {
+        if shards.windows(2).any(|pair| pair[0].path >= pair[1].path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "event shards are not sorted",
+            ));
+        }
+        let assets = sidecars::collect(root, path)?;
+        let asset_keys: Vec<_> = assets
+            .iter()
+            .map(|asset| (asset.tab, asset.parts.clone(), asset.source.stamp().clone()))
+            .collect();
+        if self.built
+            && self.shards.iter().map(|saved| &saved.shard).eq(shards)
+            && self.asset_keys == asset_keys
+        {
+            return Ok(None);
+        }
+        let old_len = self.shards.len();
+        let exact_prefix = old_len <= shards.len()
+            && self
+                .shards
+                .iter()
+                .zip(shards)
+                .all(|(saved, shard)| saved.shard == *shard);
+        let append_last = old_len == shards.len()
+            && old_len > 0
+            && self.shards[..old_len - 1]
+                .iter()
+                .zip(&shards[..old_len - 1])
+                .all(|(saved, shard)| saved.shard == *shard)
+            && self.shards[old_len - 1]
+                .shard
+                .can_append(&shards[old_len - 1]);
+        let mut rebuilding = !(exact_prefix || append_last);
+        let mut next = if rebuilding {
+            0
+        } else if append_last {
+            old_len - 1
+        } else {
+            old_len
+        };
+        let mut state = if rebuilding {
+            Vec::new()
+        } else {
+            self.shards.clone()
+        };
+        let mut index = if rebuilding {
+            Index::default()
+        } else {
+            self.index.clone()
+        };
+        let mut append_source = None;
+        if !rebuilding && append_last {
+            let source = Arc::new(root.source(&shards[old_len - 1])?);
+            let saved = &state[old_len - 1];
+            let valid = match saved.checkpoint {
+                Some(checkpoint) => checkpoint.matches(&source.file, source.len)?,
+                None => true,
+            };
+            if !valid {
+                rebuilding = true;
+                next = 0;
+                state.clear();
+                index = Index::default();
+            } else {
+                rebind_source(&mut index, &saved.source, &source);
+                state[old_len - 1].shard = shards[old_len - 1].clone();
+                state[old_len - 1].source = source.clone();
+                append_source = Some(source);
+            }
+        }
+        for (ordinal, shard) in shards.iter().enumerate().skip(next) {
+            let checkpoint = state.get(ordinal).and_then(|saved| saved.checkpoint);
+            let first = state.get(ordinal).and_then(|saved| saved.first);
+            let start = checkpoint.map_or(0, |checkpoint| checkpoint.end);
+            let source = if append_last && !rebuilding && ordinal == old_len - 1 {
+                append_source.take().expect("validated append source")
+            } else {
+                Arc::new(root.source(shard)?)
+            };
+            let mut saved = LiveShard {
+                shard: shard.clone(),
+                source,
+                checkpoint,
+                first,
+            };
+            index_shard(&mut saved, ordinal, pool, options, &mut index, start).map_err(|err| {
+                io::Error::new(err.kind(), format!("{}: {err}", shard.path.display()))
+            })?;
+            if ordinal < state.len() {
+                state[ordinal] = saved;
+            } else {
+                state.push(saved);
+            }
+        }
+        state.truncate(shards.len());
+        let dir = render(options, &index, assets)?;
+        self.shards = state;
+        self.index = index;
+        self.asset_keys = asset_keys;
+        self.built = true;
+        Ok(Some(dir))
+    }
+}
+
+fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io::Result<Dir> {
     let Index {
         mut dir,
         mut scalars,
@@ -418,27 +584,28 @@ pub(crate) fn index(
         hparams,
         layout,
         metadata: _,
-    } = index;
+    } = index.clone();
     let markers = markers(&mut scalars);
     let breakdown = options.epoch_breakdown && !markers.is_empty();
     let metrics = scalars.iter().filter_map(|(tag, series)| {
         series
             .rows
-            .last()
+            .iter()
+            .max_by_key(|row| row.step)
             .map(|row| (tag.as_str(), series.dtypes.common().cast(row.value)))
     });
     if let Some(json) = hparams.render(metrics) {
         dir.dir("hparams".into())
-            .file("hparams.json".into(), Content::Bytes(json));
+            .file("hparams.json".into(), Content::Bytes(Arc::new(json)));
     }
     if let Some(json) = layout {
         dir.dir("custom_scalars".into())
-            .file("layout.json".into(), Content::Bytes(json));
+            .file("layout.json".into(), Content::Bytes(Arc::new(json)));
     }
     if !scalars.is_empty() {
         write_scalars(
             dir.dir("scalars".into()),
-            scalars,
+            &scalars,
             &markers,
             &options.scalars,
             breakdown,
@@ -480,6 +647,44 @@ pub(crate) fn index(
             dir.step_file(name, Content::Span(span), true, step);
         }
     }
+    for asset in assets {
+        let mut parent = if asset.tab == "open3d" {
+            dir.dir("plugins".into())
+                .dir("Open3D".into())
+                .dir("~assets".into())
+        } else {
+            dir.dir(asset.tab.into())
+        };
+        for part_name in &asset.parts[..asset.parts.len().saturating_sub(1)] {
+            parent = parent.dir(part(part_name.as_os_str()));
+        }
+        let name = asset
+            .parts
+            .last()
+            .map_or_else(|| "asset".into(), |name| part(name.as_os_str()));
+        let len = asset.source.len;
+        parent.file(
+            name,
+            Content::Span(Span {
+                source: Arc::new(asset.source),
+                offset: 0,
+                len,
+            }),
+        );
+    }
+    dir.file(
+        "llms.txt".into(),
+        Content::Static(include_bytes!("../../tboardfs/llms.txt")),
+    );
+    let reports = reports::collect(&dir, &scalars, &markers, breakdown)?;
+    dir.file(
+        "catalog.json".into(),
+        Content::Bytes(Arc::new(reports.catalog)),
+    );
+    if let Some(epochs) = reports.epochs {
+        dir.file("epochs.tsv".into(), Content::Bytes(Arc::new(epochs.tsv)));
+        dir.file("epochs.json".into(), Content::Bytes(Arc::new(epochs.json)));
+    }
     if breakdown {
         epoch::add(&mut dir, &markers);
     }
@@ -500,7 +705,7 @@ fn write_graphs(dir: &mut Dir, graphs: Vec<Span>, meta: Vec<Span>) -> io::Result
         if let Some(graph) = graph_proto::graph_from_meta(&data) {
             dir.file(
                 "graph.pb".into(),
-                Content::Derived(span.source.clone(), graph),
+                Content::Derived(span.source.clone(), Arc::new(graph)),
             );
         }
     }
@@ -518,20 +723,24 @@ fn write_graphs(dir: &mut Dir, graphs: Vec<Span>, meta: Vec<Span>) -> io::Result
 }
 
 fn index_shard(
-    root: &Root,
-    shard: &Shard,
+    live: &mut LiveShard,
     shard_id: usize,
     pool: &ThreadPool,
     options: &Options,
     index: &mut Index,
+    start: u64,
 ) -> io::Result<()> {
-    let source = Arc::new(root.source(shard)?);
-    let mut first = None;
+    let LiveShard {
+        shard,
+        source,
+        checkpoint,
+        first,
+    } = live;
     let mut malformed = 0;
     let name = part(shard.path.file_name().expect("event file name"));
     let digits = options.step_digits;
     let profiles = OnceCell::new();
-    record::scan(&source.file, source.len, |batch| {
+    let scan = record::scan_from(&source.file, start, source.len, |batch| {
         batch.decode(
             pool,
             |frame| {
@@ -539,6 +748,7 @@ fn index_shard(
                 Ok((frame, event))
             },
             |(frame, event)| {
+                *checkpoint = Some(frame.checkpoint());
                 if options.raw {
                     index.dir.dir("raw".into()).dir(name.clone()).file(
                         format!("{:020}.tfrecord", frame.offset),
@@ -562,7 +772,7 @@ fn index_shard(
                 let step_stem = OnceCell::new();
                 let stem = || step_stem.get_or_init(|| format!("{step:0digits$}")).as_str();
                 if first.is_none() && event.has_values {
-                    first = Some(time);
+                    *first = Some(time);
                 }
                 let multiple = event.items.len() > 1;
                 let mut media_names = std::collections::BTreeSet::new();
@@ -575,7 +785,7 @@ fn index_shard(
                             } else {
                                 &mut index.graphs
                             };
-                            files.push(Span::payload(&source, &frame, data));
+                            files.push(Span::payload(source, &frame, data));
                         }
                         Item::GraphSummary {
                             kind,
@@ -597,11 +807,11 @@ fn index_shard(
                             } else {
                                 format!("{}_v{value_ordinal}.{native}", stem())
                             };
-                            let span = Span::payload(&source, &frame, data);
+                            let span = Span::payload(source, &frame, data);
                             dir.step_file(native_name, Content::Span(span), true, step);
                             for (ext, bytes) in [(graph_ext, graph), ("run_metadata.pbtxt", profile)] {
                                 if let Some(bytes) = bytes {
-                                    dir.step_file(format!("{}.{ext}", stem()), Content::Derived(source.clone(), bytes), true, step);
+                                    dir.step_file(format!("{}.{ext}", stem()), Content::Derived(source.clone(), Arc::new(bytes)), true, step);
                                 }
                             }
                         }
@@ -653,7 +863,7 @@ fn index_shard(
                                 write!(name, "_v{value_ordinal}").expect("formatting a string");
                             }
                             write!(name, ".{ext}").expect("formatting a string");
-                            let span = Span::payload(&source, &frame, data);
+                            let span = Span::payload(source, &frame, data);
                             if matches!(kind, Media::Embedded { .. }) {
                                 let files = if let Some(files) = index.embedded.get_mut(tag) {
                                     files
@@ -699,9 +909,9 @@ fn index_shard(
                             let header = array.npy_header()?;
                             let body = match array.into_bytes() {
                                 Cow::Borrowed(data) if !data.is_empty() => {
-                                    NpyBody::Span(Span::payload(&source, &frame, data))
+                                    NpyBody::Span(Span::payload(source, &frame, data))
                                 }
-                                data => NpyBody::Bytes(data.into_owned()),
+                                data => NpyBody::Bytes(Arc::new(data.into_owned())),
                             };
                             let dir = index.dir.dir("tensors".into()).step_tag(tag);
                             if let Some(json) = json {
@@ -711,7 +921,7 @@ fn index_shard(
                             }
                             dir.step_file(
                                 format!("{}.npy", stem()),
-                                Content::Npy(Box::new(Npy { header, body })),
+                                Content::Npy(Box::new(Npy { header: Arc::new(header), body })),
                                 true,
                                 step,
                             );
@@ -753,7 +963,8 @@ fn index_shard(
                             }
                         }
                         Item::Mesh { tag, part, array } if supported_tag(&tag) => {
-                            index.meshes.entry((tag, step)).or_default().push(part, array.into_owned());
+                            Arc::make_mut(index.meshes.entry((tag, step)).or_default())
+                                .push(part, array.into_owned());
                         }
                         Item::Hparams(content) => index.hparams.add(content.as_ref()),
                         Item::Layout(layout) => { index.layout.get_or_insert(layout); }
@@ -769,7 +980,18 @@ fn index_shard(
                 Ok(())
             },
         )
-    })?;
+    });
+    if let Err(err) = scan {
+        if !record::is_tail(&err) {
+            return Err(err);
+        }
+        if err.kind() != io::ErrorKind::UnexpectedEof {
+            eprintln!(
+                "{}: retaining complete frames before {err}",
+                shard.path.display()
+            );
+        }
+    }
     source.check()?;
     if malformed > 0 {
         eprintln!(
@@ -784,9 +1006,8 @@ fn markers(series: &mut Scalars) -> Markers {
     let mut markers = Markers::default();
     for (tag, series) in series {
         series.finish_shard();
-        let rows = &mut series.rows;
-        if !rows.is_sorted_by_key(|row| row.step) {
-            rows.sort_by_key(|row| row.step);
+        if !series.rows.is_sorted_by_key(|row| row.step) {
+            series.rows.sort_by_key(|row| row.step);
         }
         let scope = if tag == "epoch" {
             Some(None)
@@ -795,7 +1016,8 @@ fn markers(series: &mut Scalars) -> Markers {
                 .and_then(|(scope, name)| (name == "epoch").then_some(Some(scope)))
         };
         if let Some(scope) = scope {
-            let rows = rows
+            let rows = series
+                .rows
                 .iter()
                 .map(|row| (row.step, epoch_id(row.value)))
                 .collect();
@@ -841,7 +1063,7 @@ fn write_histograms(
                 for &format in formats {
                     dir.step_file(
                         format!("{stem}.{}", format.ext()),
-                        Content::Bytes(table::render(&columns, format)?),
+                        Content::Bytes(Arc::new(table::render(&columns, format)?)),
                         false,
                         step,
                     );
@@ -854,13 +1076,14 @@ fn write_histograms(
 
 fn write_scalars(
     dir: &mut Dir,
-    series: Scalars,
+    series: &Scalars,
     markers: &Markers,
     formats: &[Format],
     breakdown: bool,
 ) -> io::Result<()> {
     for (tag, rows) in series {
-        let epoch = epochs(markers, &tag);
+        let sorted_rows = &rows.rows;
+        let epoch = epochs(markers, tag);
         let (parent, leaf) = tag
             .rsplit_once('/')
             .map_or((None, tag.as_str()), |(parent, leaf)| (Some(parent), leaf));
@@ -871,22 +1094,27 @@ fn write_scalars(
         let name = part(leaf.as_ref());
         let dtype = rows.dtypes.common();
         let ranges = if breakdown {
-            epoch::ranges(&rows.rows, &epoch)
+            epoch::ranges(sorted_rows, &epoch)
         } else {
             BTreeMap::new()
         };
         for &format in formats {
-            let content = Content::Bytes(scalar::render(&rows.rows, dtype, &epoch, format)?);
+            let content = Content::Bytes(Arc::new(scalar::render(
+                sorted_rows,
+                dtype,
+                &epoch,
+                format,
+            )?));
             let projection = match ranges.first_key_value() {
                 None => Projection::None,
-                Some((&id, spans)) if spans.len() == 1 && spans[0] == (0..rows.rows.len()) => {
+                Some((&id, spans)) if spans.len() == 1 && spans[0] == (0..sorted_rows.len()) => {
                     Projection::Whole(id)
                 }
                 Some(_) => Projection::Slices(
                     ranges
                         .iter()
                         .map(|(&id, spans)| {
-                            scalar::render_slice(&rows.rows, spans, dtype, id, format)
+                            scalar::render_slice(sorted_rows, spans, dtype, id, format)
                                 .map(|bytes| (id, bytes))
                         })
                         .collect::<io::Result<_>>()?,
@@ -898,6 +1126,9 @@ fn write_scalars(
                 false,
                 projection,
             );
+            if let Some(Entry::File(leaf)) = parent.0.get_mut(&format!("{name}.{}", format.ext())) {
+                leaf.scalar_tag = Some(Arc::from(tag.as_str()));
+            }
         }
     }
     Ok(())

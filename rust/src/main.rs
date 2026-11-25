@@ -24,6 +24,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 
@@ -99,6 +100,29 @@ struct Args {
         help = "Omit epoch views; keep canonical epoch columns"
     )]
     no_epoch_breakdown: bool,
+    #[arg(long, default_value = "150", value_parser = scan_age, help = "Seconds between local scans for new sources; inf disables rescans")]
+    refresh_age_seconds: ScanAge,
+    #[arg(long, default_value = "120", value_parser = check_age, help = "Seconds between checks of known logfiles")]
+    source_check_seconds: Duration,
+}
+
+#[derive(Clone)]
+struct ScanAge(Option<Duration>);
+
+fn scan_age(value: &str) -> Result<ScanAge, String> {
+    if value.eq_ignore_ascii_case("inf") {
+        Ok(ScanAge(None))
+    } else {
+        check_age(value).map(|age| ScanAge(Some(age)))
+    }
+}
+
+fn check_age(value: &str) -> Result<Duration, String> {
+    value
+        .parse::<f64>()
+        .ok()
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .ok_or_else(|| "expected a finite, nonnegative number of seconds".into())
 }
 
 fn run(args: Args) -> io::Result<()> {
@@ -116,7 +140,7 @@ fn run(args: Args) -> io::Result<()> {
             "mount point must be empty",
         ));
     }
-    let root = source::Root::new(&source)?;
+    let root = source::Root::new(&source, &mountpoint)?;
     let mut scalars = args.scalar_format.0;
     if scalars.is_empty() {
         scalars.extend([Format::Json, Format::Tsv]);
@@ -133,7 +157,17 @@ fn run(args: Args) -> io::Result<()> {
         pr_curve_npy: args.pr_curve_npy,
         epoch_breakdown: !args.no_epoch_breakdown,
     };
-    mount::mount(root, &mountpoint, args.index_workers.into(), options)
+    let refresh = mount::Refresh {
+        scan: args.refresh_age_seconds.0,
+        check: args.source_check_seconds,
+    };
+    mount::mount(
+        root,
+        &mountpoint,
+        args.index_workers.into(),
+        options,
+        refresh,
+    )
 }
 
 fn main() -> ExitCode {

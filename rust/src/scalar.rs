@@ -37,7 +37,7 @@ pub(crate) enum Dtype {
     F64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Dtypes(u16);
 
 impl Dtypes {

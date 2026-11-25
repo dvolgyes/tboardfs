@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::{Content, Dir, Entry, Leaf, Markers, epochs};
 use crate::scalar::Row;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) enum Projection {
     #[default]
     None,
@@ -78,7 +78,7 @@ fn visit<'a>(
                 }
                 Projection::Slices(slices) => {
                     for (id, bytes) in slices.into_vec() {
-                        insert(groups, id, path, name, Content::Bytes(bytes));
+                        insert(groups, id, path, name, Content::Bytes(Arc::new(bytes)));
                     }
                 }
             },
@@ -97,6 +97,7 @@ fn insert_file(dir: &mut Dir, path: &[&str], name: &str, content: Content) {
             Entry::File(Leaf {
                 content,
                 projection: Projection::None,
+                scalar_tag: None,
             }),
         );
         return;
@@ -114,7 +115,10 @@ fn share(content: &mut Content) -> Content {
         Content::Span(span) => Content::Span(span.clone()),
         Content::Shared(shared) => Content::Shared(shared.clone()),
         _ => {
-            let data = Arc::new(std::mem::replace(content, Content::Bytes(Vec::new())));
+            let data = Arc::new(std::mem::replace(
+                content,
+                Content::Bytes(Arc::new(Vec::new())),
+            ));
             *content = Content::Shared(data.clone());
             Content::Shared(data)
         }

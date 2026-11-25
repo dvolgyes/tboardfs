@@ -9,6 +9,7 @@ const MAX_METADATA: usize = 1024 * 1024;
 const MAX_SHAPE: usize = 65_536;
 const MAX_OUTPUT: usize = 128 * 1024 * 1024;
 
+#[derive(Clone)]
 pub(crate) struct Part {
     component: Option<usize>,
     name: String,
@@ -68,7 +69,7 @@ impl Part {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Group {
     metadata: Option<Part>,
     arrays: [Option<Array<'static>>; 3],
@@ -87,7 +88,7 @@ impl Group {
         }
     }
 
-    pub(crate) fn render(self) -> io::Result<Vec<(&'static str, Vec<u8>)>> {
+    pub(crate) fn render(&self) -> io::Result<Vec<(&'static str, Vec<u8>)>> {
         let [Some(vertices), faces, colors] = &self.arrays else {
             return Ok(Vec::new());
         };
@@ -135,7 +136,7 @@ impl Group {
         write_json_string(&mut json, &metadata.config)?;
         json.push(b'}');
         take_budget(&mut remaining, json.len())?;
-        files.push(("npz", npz(self.arrays, remaining)?));
+        files.push(("npz", npz(&self.arrays, remaining)?));
         files.push(("json", json));
         Ok(files)
     }
@@ -159,7 +160,7 @@ fn take_budget(remaining: &mut usize, size: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn npz(arrays: [Option<Array<'static>>; 3], budget: usize) -> io::Result<Vec<u8>> {
+fn npz(arrays: &[Option<Array<'static>>; 3], budget: usize) -> io::Result<Vec<u8>> {
     let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options =
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -171,13 +172,12 @@ fn npz(arrays: [Option<Array<'static>>; 3], budget: usize) -> io::Result<Vec<u8>
     {
         let Some(array) = array else { continue };
         let header = array.npy_header()?;
-        let bytes = array.into_bytes();
-        take_budget(&mut remaining, header.len() + bytes.len())?;
+        let bytes = array.as_bytes();
         archive
             .start_file(name, options)
             .map_err(io::Error::other)?;
         archive.write_all(&header)?;
-        archive.write_all(&bytes)?;
+        archive.write_all(bytes)?;
     }
     let output = archive.finish().map_err(io::Error::other)?.into_inner();
     if output.len() > budget {

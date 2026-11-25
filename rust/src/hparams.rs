@@ -4,7 +4,7 @@ use crate::event::{Number, Wire};
 
 type Object = Map<std::string::String, Value>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Hparams {
     cost: usize,
     seen: bool,

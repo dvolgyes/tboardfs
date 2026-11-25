@@ -14,7 +14,48 @@ const DECODE_BYTES: usize = 1024 * 1024;
 
 pub(crate) struct Frame<'a> {
     pub offset: u64,
+    expected_crc: u32,
     pub data: &'a [u8],
+}
+
+impl Frame<'_> {
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            offset: self.offset,
+            end: self.offset + HEADER_BYTES + self.data.len() as u64 + TRAILER_BYTES,
+            expected_crc: self.expected_crc,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Checkpoint {
+    offset: u64,
+    pub end: u64,
+    expected_crc: u32,
+}
+
+impl Checkpoint {
+    /// Revalidate only the last frame of an assumed append-only prefix.
+    pub(crate) fn matches(self, file: &File, len: u64) -> io::Result<bool> {
+        if self.end > len {
+            return Ok(false);
+        }
+        let remaining = self.end - self.offset;
+        let mut reader = PositionalReader {
+            file,
+            offset: self.offset,
+        }
+        .take(remaining);
+        let mut data = Vec::new();
+        let result = read_frame(&mut reader, self.offset, remaining, &mut data, 0)
+            .and_then(|meta| Ok(meta.validate(&data)?.checkpoint()));
+        match result {
+            Ok(actual) => Ok(actual.end == self.end && actual.expected_crc == self.expected_crc),
+            Err(err) if is_tail(&err) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 struct FrameMeta {
@@ -35,6 +76,7 @@ impl FrameMeta {
         }
         Ok(Frame {
             offset: self.offset,
+            expected_crc: self.expected_crc,
             data,
         })
     }
@@ -94,18 +136,42 @@ fn masked_crc(data: &[u8]) -> u32 {
         .wrapping_add(0xa282_ead8)
 }
 
+#[derive(Debug)]
+struct FramingError {
+    offset: u64,
+    message: String,
+}
+
+impl std::fmt::Display for FramingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TFRecord at byte {}: {}", self.offset, self.message)
+    }
+}
+
+impl std::error::Error for FramingError {}
+
+pub(crate) fn is_tail(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|cause| cause.is::<FramingError>())
+}
+
 fn frame_error(kind: io::ErrorKind, offset: u64, message: &str) -> io::Error {
-    io::Error::new(kind, format!("TFRecord at byte {offset}: {message}"))
+    io::Error::new(
+        kind,
+        FramingError {
+            offset,
+            message: message.to_owned(),
+        },
+    )
 }
 
 fn read_part(reader: &mut impl Read, bytes: &mut [u8], offset: u64, part: &str) -> io::Result<()> {
     reader.read_exact(bytes).map_err(|err| {
-        let message = if err.kind() == io::ErrorKind::UnexpectedEof {
-            format!("truncated {part}")
+        if err.kind() == io::ErrorKind::UnexpectedEof {
+            frame_error(err.kind(), offset, &format!("truncated {part}"))
         } else {
-            format!("reading {part}: {err}")
-        };
-        frame_error(err.kind(), offset, &message)
+            err
+        }
     })
 }
 
@@ -164,14 +230,36 @@ fn read_frame(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn scan(
     file: &File,
     len: u64,
+    consume: impl FnMut(Batch<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    scan_from(file, 0, len, consume)
+}
+
+/// Scan a snapshot ending at `len`, starting at a known frame boundary.
+pub(crate) fn scan_from(
+    file: &File,
+    start: u64,
+    len: u64,
     mut consume: impl FnMut(Batch<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let source = PositionalReader { file, offset: 0 }.take(len);
+    let Some(remaining) = len.checked_sub(start) else {
+        return Err(frame_error(
+            io::ErrorKind::UnexpectedEof,
+            start,
+            "scan start exceeds snapshot length",
+        ));
+    };
+    let source = PositionalReader {
+        file,
+        offset: start,
+    }
+    .take(remaining);
     let mut reader = BufReader::with_capacity(64 * 1024, source);
-    let mut offset = 0;
+    let mut offset = start;
     let mut data = Vec::new();
     let mut frames = Vec::new();
     while offset < len {
@@ -273,6 +361,114 @@ mod tests {
             err.to_string(),
             format!("TFRecord at byte {offset}: {reason}")
         );
+        assert!(is_tail(&err));
+    }
+
+    fn checkpoint(file: &File, len: u64) -> Checkpoint {
+        let mut result = None;
+        scan(file, len, |batch| {
+            batch.decode(
+                &pool(),
+                |frame| Ok(frame.checkpoint()),
+                |checkpoint| {
+                    result = Some(checkpoint);
+                    Ok(())
+                },
+            )
+        })
+        .unwrap();
+        result.unwrap()
+    }
+
+    #[test]
+    fn scan_from_resumes_without_reading_earlier_corruption() {
+        let mut bytes = frame(b"earlier");
+        let boundary = bytes.len() as u64;
+        bytes.extend(frame(b"checkpoint"));
+        bytes.extend(frame(b"appended"));
+        let file = input(&bytes);
+        let point = checkpoint(&file, boundary + frame(b"checkpoint").len() as u64);
+        assert_eq!(point.end, boundary + frame(b"checkpoint").len() as u64);
+
+        file.write_at(b"x", HEADER_BYTES).unwrap();
+        let mut seen = Vec::new();
+        scan_from(&file, point.end, bytes.len() as u64, |batch| {
+            batch.decode(&pool(), Ok, |frame| {
+                seen.push(frame.data.to_vec());
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(seen, [b"appended".to_vec()]);
+    }
+
+    #[test]
+    fn checkpoint_rejects_replaced_crc_valid_frame() {
+        let original = frame(b"original");
+        let file = input(&original);
+        let point = checkpoint(&file, original.len() as u64);
+        let replacement = frame(b"replaced");
+        assert_eq!(replacement.len(), original.len());
+        file.write_at(&replacement, 0).unwrap();
+        assert!(!point.matches(&file, replacement.len() as u64).unwrap());
+    }
+
+    #[test]
+    fn checkpoint_matches_its_validated_frame() {
+        let bytes = frame(b"checkpoint");
+        let file = input(&bytes);
+        let point = checkpoint(&file, bytes.len() as u64);
+        assert!(point.matches(&file, bytes.len() as u64).unwrap());
+        assert!(!point.matches(&file, bytes.len() as u64 - 1).unwrap());
+    }
+
+    #[test]
+    fn scan_delivers_valid_prefix_before_bad_crc_or_incomplete_tail() {
+        let good = frame(b"valid");
+        let mut bad_crc = frame(b"bad");
+        bad_crc[HEADER_BYTES as usize] ^= 1;
+        let incomplete = frame(b"tail");
+        for tail in [&bad_crc[..], &incomplete[..incomplete.len() - 1]] {
+            let mut bytes = good.clone();
+            bytes.extend_from_slice(tail);
+            let mut seen = Vec::new();
+            let err = scan(&input(&bytes), bytes.len() as u64, |batch| {
+                batch.decode(&pool(), Ok, |frame| {
+                    seen.push(frame.data.to_vec());
+                    Ok(())
+                })
+            })
+            .unwrap_err();
+            assert_eq!(seen, [b"valid".to_vec()]);
+            assert!(is_tail(&err));
+        }
+    }
+
+    #[test]
+    fn consumer_errors_are_not_mistaken_for_framing_errors() {
+        let bytes = frame(b"valid");
+        let err = scan(&input(&bytes), bytes.len() as u64, |_| {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "consumer failed",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!is_tail(&err));
+    }
+
+    #[test]
+    fn strict_framing_errors_have_distinct_provenance() {
+        let mut bad = frame(b"payload");
+        bad[HEADER_BYTES as usize] ^= 1;
+        let err = scan(&input(&bad), bad.len() as u64, |batch| {
+            batch.decode(&pool(), Ok, |_| Ok(()))
+        })
+        .unwrap_err();
+        assert!(is_tail(&err));
+        let consumer = io::Error::new(io::ErrorKind::UnexpectedEof, "renderer EOF");
+        assert!(!is_tail(&consumer));
     }
 
     #[test]
