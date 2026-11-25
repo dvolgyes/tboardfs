@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rayon::ThreadPool;
 
-use crate::event::{self, Item, Media, Number};
+use crate::event::{self, Cell, Item, Media, Number, TextKind};
 use crate::histogram::{self, Observation};
 use crate::pr_curve;
 use crate::record;
@@ -122,6 +122,10 @@ impl Dir {
             name
         };
         self.0.insert(name, Entry::File(content));
+    }
+
+    fn step_bytes(&mut self, step: i64, ext: &str, bytes: Vec<u8>) {
+        self.store_file(format!("{step:06}.{ext}"), Content::Bytes(bytes), true);
     }
 }
 
@@ -392,18 +396,10 @@ fn index_shard(
                         Item::PrCurve { tag, array } if supported_tag(tag) => {
                             let dir = index.dir.dir("pr_curves".into()).tag(tag);
                             for (format, bytes) in pr_curve::render(&array)? {
-                                dir.store_file(
-                                    format!("{step:06}.{}", format.ext()),
-                                    Content::Bytes(bytes),
-                                    true,
-                                );
+                                dir.step_bytes(step, format.ext(), bytes);
                             }
                             if options.pr_curve_npy {
-                                dir.store_file(
-                                    format!("{step:06}.npy"),
-                                    Content::Bytes(array.npy()?),
-                                    true,
-                                );
+                                dir.step_bytes(step, "npy", array.npy()?);
                             }
                         }
                         Item::Tensor { tag, array } if supported_tag(tag) => {
@@ -417,7 +413,7 @@ fn index_shard(
                             };
                             let dir = index.dir.dir("tensors".into()).tag(tag);
                             if let Some(json) = json {
-                                dir.store_file(format!("{step:06}.json"), Content::Bytes(json), true);
+                                dir.step_bytes(step, "json", json);
                             } else {
                                 eprintln!("tboardfs-rust: tensor {tag:?} at step {step} exceeds the nested JSON array limit");
                             }
@@ -426,6 +422,42 @@ fn index_shard(
                                 Content::Npy(Box::new(Npy { header, body })),
                                 true,
                             );
+                        }
+                        Item::Strings { tag, kind, array } if supported_tag(tag) => {
+                            let tab = match kind {
+                                TextKind::Text => "text",
+                                TextKind::Tensor => "tensors",
+                                TextKind::PrCurve => "pr_curves",
+                            };
+                            let dir = index.dir.dir(tab.into()).tag(tag);
+                            match kind {
+                                TextKind::PrCurve => {
+                                    for (format, bytes) in pr_curve::render_strings(&array)? {
+                                        dir.step_bytes(step, format.ext(), bytes);
+                                    }
+                                    if options.pr_curve_npy {
+                                        dir.step_bytes(step, "npy", array.npy()?);
+                                    }
+                                }
+                                TextKind::Text | TextKind::Tensor => {
+                                    if matches!(kind, TextKind::Tensor) || array.len() > 1 {
+                                        let json = tensor::json_array(
+                                            &array.dtype(),
+                                            array.shape(),
+                                            array.len(),
+                                            |i| Cell::Text(array.cell(i)),
+                                        )?;
+                                        if let Some(json) = json {
+                                            dir.step_bytes(step, "json", json);
+                                        }
+                                    }
+                                    if matches!(kind, TextKind::Text) {
+                                        dir.step_bytes(step, "txt", array.markdown());
+                                    } else {
+                                        dir.step_bytes(step, "npy", array.npy()?);
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }

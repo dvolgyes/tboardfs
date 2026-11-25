@@ -71,11 +71,11 @@ pub(crate) fn render(columns: &[Column], format: Format) -> io::Result<Vec<u8>> 
     )
 }
 
-pub(crate) fn render_rows<'a>(
-    names: impl Iterator<Item = &'a str> + Clone,
+pub(crate) fn render_rows<'n, 'v>(
+    names: impl Iterator<Item = &'n str> + Clone,
     rows: usize,
     format: Format,
-    value: impl Fn(usize, usize) -> Cell,
+    value: impl Fn(usize, usize) -> Cell<'v>,
 ) -> io::Result<Vec<u8>> {
     match format {
         Format::Json => render_json(names, rows, value),
@@ -87,10 +87,10 @@ pub(crate) fn render_rows<'a>(
     }
 }
 
-fn render_json<'a>(
-    names: impl Iterator<Item = &'a str> + Clone,
+fn render_json<'n, 'v>(
+    names: impl Iterator<Item = &'n str> + Clone,
     rows: usize,
-    value: impl Fn(usize, usize) -> Cell,
+    value: impl Fn(usize, usize) -> Cell<'v>,
 ) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     if rows == 0 {
@@ -121,7 +121,7 @@ fn render_json<'a>(
     Ok(output)
 }
 
-fn write_json_string(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
+pub(crate) fn write_json_string(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
     output.push(b'"');
     if !value
         .bytes()
@@ -151,9 +151,10 @@ fn write_json_string(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn write_cell(output: &mut Vec<u8>, value: Cell, json: bool) -> io::Result<()> {
+fn write_cell(output: &mut Vec<u8>, value: Cell<'_>, json: bool) -> io::Result<()> {
     match value {
         Cell::Real(value) => write_number(output, value, json),
+        Cell::Text(value) => write_json_string(output, value),
         Cell::Complex { real, imag, .. } if json => {
             output.push(b'[');
             write_float(output, real, true)?;
@@ -227,11 +228,11 @@ fn write_float(output: &mut Vec<u8>, value: f64, json: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn render_text<'a>(
-    names: impl Iterator<Item = &'a str> + Clone,
+fn render_text<'n, 'v>(
+    names: impl Iterator<Item = &'n str> + Clone,
     rows: usize,
     format: Format,
-    value: impl Fn(usize, usize) -> Cell,
+    value: impl Fn(usize, usize) -> Cell<'v>,
 ) -> io::Result<Vec<u8>> {
     let separator = if format == Format::Tsv { b'\t' } else { b',' };
     let mut output = Vec::new();
@@ -242,16 +243,39 @@ fn render_text<'a>(
         output.extend_from_slice(name.as_bytes());
     }
     output.push(b'\n');
+    let single = names.clone().nth(1).is_none();
     for row in 0..rows {
         for (index, _) in names.clone().enumerate() {
             if index > 0 {
                 output.push(separator);
             }
-            write_cell(&mut output, value(row, index), false)?;
+            match value(row, index) {
+                Cell::Text(text) => write_delimited(&mut output, text, separator, single),
+                value => write_cell(&mut output, value, false)?,
+            }
         }
         output.push(b'\n');
     }
     Ok(output)
+}
+
+fn write_delimited(output: &mut Vec<u8>, text: &str, separator: u8, single: bool) {
+    if (single && text.is_empty())
+        || text
+            .bytes()
+            .any(|b| b == separator || matches!(b, b'\n' | b'\r' | b'"'))
+    {
+        output.push(b'"');
+        for part in text.split_inclusive('"') {
+            output.extend_from_slice(part.as_bytes());
+            if part.ends_with('"') {
+                output.push(b'"');
+            }
+        }
+        output.push(b'"');
+    } else {
+        output.extend_from_slice(text.as_bytes());
+    }
 }
 
 fn render_npz(columns: &[Column]) -> io::Result<Vec<u8>> {

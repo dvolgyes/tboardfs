@@ -6,6 +6,7 @@ mod record;
 mod source;
 mod table;
 mod tensor;
+mod text;
 mod view;
 mod visual;
 

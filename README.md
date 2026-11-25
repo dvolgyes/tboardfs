@@ -105,11 +105,11 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Encoded images and video clips retain their original bytes, and GIF images appear under `videos/`.
 - Scalar rows appear in JSON and TSV, with epochs from scalar markers.
 - Legacy audio summaries and TensorFlow 2 clip tensors expose the original audio bytes under `audio/`.
-- Ordinary numeric tensors expose JSON and NPY with their shape and dtype.
+- Ordinary numeric and string tensors expose JSON and NPY with their shape and dtype.
+- Text summaries expose the original decoded text or a Markdown preview, with a JSON companion for tables.
 - Histogram bucket and percentile tables default to JSON, TSV, and NPZ, with a comma-separated `--histogram-format`
   selection from `json,tsv,npz,csv`.
-- Precision-recall curves from numeric tensors expose JSON and TSV, with the original NPY array available through
-  `--pr-curve-npy`.
+- Precision-recall curves expose JSON and TSV, with the original NPY array available through `--pr-curve-npy`.
 - Use `--raw` to expose exact TFRecord frames, including records with no typed export.
 - The mount starts indexing the newest run in a background thread and uses four parser workers by default
   (`--index-workers N`).

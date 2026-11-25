@@ -1,11 +1,22 @@
 use std::io::{self, Write};
 
 use crate::event::{Array, Cell, Number};
+use crate::table::write_json_string;
 
 const MAX_EMPTY_ARRAY_NODES: usize = 65_536;
 
 pub(crate) fn json(array: &Array<'_>) -> io::Result<Option<Vec<u8>>> {
-    let shape = array.shape();
+    json_array(array.dtype_name(), array.shape(), array.len(), |i| {
+        array.cell(i)
+    })
+}
+
+pub(crate) fn json_array<'a>(
+    dtype: &str,
+    shape: &[u64],
+    len: usize,
+    cell: impl Fn(usize) -> Cell<'a>,
+) -> io::Result<Option<Vec<u8>>> {
     let zero = shape.iter().position(|&dim| dim == 0);
     if !valid_shape(shape, zero) {
         return Ok(None);
@@ -18,11 +29,11 @@ pub(crate) fn json(array: &Array<'_>) -> io::Result<Option<Vec<u8>>> {
         write!(output, "{dim}")?;
     }
     output.extend_from_slice(b"],\"dtype\":\"");
-    output.extend_from_slice(array.dtype_name().as_bytes());
+    output.extend_from_slice(dtype.as_bytes());
     output.extend_from_slice(b"\",\"values\":");
     let mut index = 0;
-    write_values(&mut output, array, shape, &mut index)?;
-    debug_assert_eq!(index, array.len());
+    write_values(&mut output, &cell, shape, &mut index)?;
+    debug_assert_eq!(index, len);
     output.extend_from_slice(b"}\n");
     Ok(Some(output))
 }
@@ -56,28 +67,29 @@ fn comma(output: &mut Vec<u8>, needed: bool) {
     }
 }
 
-fn write_values(
+fn write_values<'a>(
     output: &mut Vec<u8>,
-    array: &Array<'_>,
+    cell: &impl Fn(usize) -> Cell<'a>,
     shape: &[u64],
     index: &mut usize,
 ) -> io::Result<()> {
     let Some((&dim, rest)) = shape.split_first() else {
-        write_cell(output, array.cell(*index))?;
+        write_cell(output, cell(*index))?;
         *index += 1;
         return Ok(());
     };
     output.push(b'[');
     for child in 0..dim {
         comma(output, child != 0);
-        write_values(output, array, rest, index)?;
+        write_values(output, cell, rest, index)?;
     }
     output.push(b']');
     Ok(())
 }
 
-fn write_cell(output: &mut Vec<u8>, cell: Cell) -> io::Result<()> {
+fn write_cell(output: &mut Vec<u8>, cell: Cell<'_>) -> io::Result<()> {
     match cell {
+        Cell::Text(value) => write_json_string(output, value)?,
         Cell::Real(Number::Int(value)) => write!(output, "{value}")?,
         Cell::Real(Number::Uint(value)) => write!(output, "{value}")?,
         Cell::Real(Number::Bool(value)) => {

@@ -4,6 +4,8 @@ use std::io;
 
 use quick_protobuf::{BytesReader, Error, Result};
 
+use crate::text::Strings;
+
 const MAX_ITEMS: usize = 65_536;
 const MAX_GROUP_DEPTH: u8 = 16;
 const DT_STRING: u32 = 7;
@@ -43,6 +45,17 @@ pub(crate) enum Item<'a> {
         tag: &'a str,
         array: Array<'a>,
     },
+    Strings {
+        tag: &'a str,
+        kind: TextKind,
+        array: Strings<'a>,
+    },
+}
+
+pub(crate) enum TextKind {
+    Text,
+    Tensor,
+    PrCurve,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,8 +104,9 @@ pub(crate) enum Number {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Cell {
+pub(crate) enum Cell<'a> {
     Real(Number),
+    Text(&'a str),
     Complex { real: f64, imag: f64, single: bool },
 }
 
@@ -116,7 +130,7 @@ impl<'a> Array<'a> {
         self.data.len() / numeric_dtype(self.dtype).unwrap().width
     }
 
-    pub(crate) fn cell(&self, index: usize) -> Cell {
+    pub(crate) fn cell(&self, index: usize) -> Cell<'static> {
         let (real, imag, single) = match self.dtype {
             8 => {
                 let bytes = &self.data[index * 8..][..8];
@@ -144,47 +158,54 @@ impl<'a> Array<'a> {
     }
 
     pub(crate) fn npy(self) -> io::Result<Vec<u8>> {
-        let mut out = self.npy_prefix(self.data.len())?;
+        let mut out = npy_prefix(self.descr(), &self.shape, self.data.len())?;
         out.extend_from_slice(&self.data);
         Ok(out)
     }
 
     pub(crate) fn npy_header(&self) -> io::Result<Vec<u8>> {
-        self.npy_prefix(0)
+        npy_header(self.descr(), &self.shape)
     }
 
     pub(crate) fn into_bytes(self) -> Cow<'a, [u8]> {
         self.data
     }
 
-    fn npy_prefix(&self, payload_capacity: usize) -> io::Result<Vec<u8>> {
-        let spec =
-            numeric_dtype(self.dtype).ok_or_else(|| invalid_data("unsupported numeric dtype"))?;
-        let mut header = format!(
-            "{{'descr': '{}', 'fortran_order': False, 'shape': (",
-            spec.npy
-        );
-        for (index, dim) in self.shape.iter().enumerate() {
-            if index != 0 {
-                header.push_str(", ");
-            }
-            write!(header, "{dim}").expect("formatting a string");
-        }
-        if self.shape.len() == 1 {
-            header.push(',');
-        }
-        header.push_str("), }");
-        let padding = (16 - ((10 + header.len() + 1) % 16)) % 16;
-        let header_len = u16::try_from(header.len() + padding + 1)
-            .map_err(|_| invalid_data("NumPy header too large"))?;
-        let mut out = Vec::with_capacity(10 + usize::from(header_len) + payload_capacity);
-        out.extend_from_slice(b"\x93NUMPY\x01\x00");
-        out.extend_from_slice(&header_len.to_le_bytes());
-        out.extend_from_slice(header.as_bytes());
-        out.resize(out.len() + padding, b' ');
-        out.push(b'\n');
-        Ok(out)
+    fn descr(&self) -> &'static str {
+        numeric_dtype(self.dtype).unwrap().npy
     }
+}
+
+fn npy_header(descr: &str, shape: &[u64]) -> io::Result<Vec<u8>> {
+    npy_prefix(descr, shape, 0)
+}
+
+pub(crate) fn npy_prefix(
+    descr: &str,
+    shape: &[u64],
+    payload_capacity: usize,
+) -> io::Result<Vec<u8>> {
+    let mut header = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': (");
+    for (index, dim) in shape.iter().enumerate() {
+        if index != 0 {
+            header.push_str(", ");
+        }
+        write!(header, "{dim}").expect("formatting a string");
+    }
+    if shape.len() == 1 {
+        header.push(',');
+    }
+    header.push_str("), }");
+    let padding = (16 - ((10 + header.len() + 1) % 16)) % 16;
+    let header_len = u16::try_from(header.len() + padding + 1)
+        .map_err(|_| invalid_data("NumPy header too large"))?;
+    let mut out = Vec::with_capacity(10 + usize::from(header_len) + payload_capacity);
+    out.extend_from_slice(b"\x93NUMPY\x01\x00");
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    out.resize(out.len() + padding, b' ');
+    out.push(b'\n');
+    Ok(out)
 }
 
 fn invalid_data(message: &'static str) -> io::Error {
@@ -441,11 +462,41 @@ fn value<'a>(
             if tensor.dtype == DT_STRING || Media::plugin(plugin) == Some(Media::Video) =>
         {
             let kind = Media::plugin(plugin).or_else(|| {
-                (plugin.is_empty() && tensor.content.is_empty() && !tensor.not_image_envelope)
+                (plugin.is_empty()
+                    && tensor.content.is_empty()
+                    && tensor.strings >= 3
+                    && !tensor.not_image_envelope)
                     .then_some(Media::Image)
             });
             if let Some(kind) = kind {
                 tensor.media(tensor_fields, kind, name, ordinal, items)?;
+            } else if let Some(kind) = match plugin {
+                name if name.eq_ignore_ascii_case("tensors") => Some(TextKind::Tensor),
+                name if name.eq_ignore_ascii_case("pr_curve")
+                    || name.eq_ignore_ascii_case("pr_curves") =>
+                {
+                    Some(TextKind::PrCurve)
+                }
+                "" if tensor.strings > 0 => Some(TextKind::Text),
+                name if name.eq_ignore_ascii_case("text") && tensor.strings > 0 => {
+                    Some(TextKind::Text)
+                }
+                _ => None,
+            } {
+                let array = tensor.string_array(tensor_fields, generated_budget)?;
+                if let Some(array) = array.filter(|array| {
+                    !matches!(kind, TextKind::PrCurve) || (1..=*pr_budget).contains(&array.len())
+                }) {
+                    if matches!(kind, TextKind::PrCurve) {
+                        *pr_budget -= array.len();
+                    }
+                    reserve_items(items, 1)?;
+                    items.push(Item::Strings {
+                        tag: name,
+                        kind,
+                        array,
+                    });
+                }
             }
         }
         Value::Tensor if plugin.eq_ignore_ascii_case("scalars") => {
@@ -763,6 +814,30 @@ impl<'a> Tensor<'a> {
         }
         Ok(())
     }
+
+    fn string_array(&self, fields: &'a [u8], budget: &mut usize) -> Result<Option<Strings<'a>>> {
+        if self.shape.unknown_rank || self.shape.rank > MAX_NUMPY_RANK || self.strings > MAX_ITEMS {
+            return Ok(None);
+        }
+        let mut raw = Vec::with_capacity(self.strings);
+        let mut outer = Wire::new(fields);
+        while let Some(tag) = outer.next()? {
+            if tag != 66 {
+                outer.skip(tag, 0)?;
+                continue;
+            }
+            let mut tensor = Wire::new(outer.bytes()?);
+            while let Some(tag) = tensor.next()? {
+                if tag == 66 {
+                    raw.push(tensor.bytes()?);
+                } else {
+                    tensor.skip(tag, 0)?;
+                }
+            }
+        }
+        Ok(Strings::new(self.shape.dimensions().collect(), raw, budget))
+    }
+
     fn array(
         &self,
         fields: &'a [u8],
