@@ -8,6 +8,7 @@ use fuser::{Errno, INodeNo};
 use rayon::ThreadPool;
 
 use super::tree::Tree;
+use crate::name;
 use crate::source::{Root, Shard};
 use crate::view::{self, Dir, LiveIndex};
 
@@ -78,6 +79,10 @@ impl Indexer {
 
 pub(super) struct Local {
     path: PathBuf,
+    pub(super) base: String,
+    pub(super) shortened: bool,
+    pub(super) shortened_children: usize,
+    pub(super) names: name::Map,
     shards: Vec<Shard>,
     index: Option<Box<LiveIndex>>,
     scanned: Instant,
@@ -89,12 +94,20 @@ impl Local {
     pub(super) fn new(path: PathBuf, now: Instant) -> Self {
         Self {
             path,
+            base: String::new(),
+            shortened: false,
+            shortened_children: 0,
+            names: name::Map::new(),
             shards: Vec::new(),
             index: None,
             scanned: now,
             checked: now,
             dirty: false,
         }
+    }
+
+    pub(super) fn raw_name(&self) -> &std::ffi::OsStr {
+        self.path.file_name().expect("non-root source directory")
     }
 }
 
@@ -123,10 +136,9 @@ impl State {
             return ino;
         }
         let parent = self.add(path.parent().expect("non-root folder"), now);
-        let name = view::run_name(path).last().expect("non-root folder");
         let ino = self
             .tree
-            .source_dir(parent, name, Local::new(path.to_owned(), now));
+            .source_dir(parent, Local::new(path.to_owned(), now));
         self.paths.insert(path.to_owned(), ino);
         ino
     }
@@ -259,10 +271,7 @@ impl State {
     }
 
     pub(super) fn touch(&mut self, ino: INodeNo, indexer: &Indexer) -> Result<(), Errno> {
-        let owner = self.tree.get(ino)?.owner;
-        if !self.tree.active(owner) || !self.tree.active(ino) {
-            return Ok(());
-        }
+        let owner = self.tree.visible(ino)?.owner;
         let now = Instant::now();
         self.update(owner, indexer, now).map_err(|err| {
             eprintln!("tboardfs-rust: refreshing inode {}: {err}", owner.0);
@@ -274,7 +283,7 @@ impl State {
         let parent = self.tree.node(owner).parent;
         if parent != owner && self.due(owner, indexer, now) {
             self.scan(parent, indexer, now)?;
-            if !self.tree.active(owner) {
+            if self.tree.visible(owner).is_err() {
                 return Ok(());
             }
         }

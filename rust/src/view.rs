@@ -3,7 +3,6 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,6 +14,8 @@ use crate::graph_proto;
 use crate::histogram::{self, Observation};
 use crate::hparams::Hparams;
 use crate::mesh;
+use crate::name;
+use crate::open3d;
 use crate::pr_curve;
 use crate::record;
 use crate::scalar::{self, Dtype, Dtypes, Row};
@@ -100,7 +101,11 @@ impl NpyBody {
     }
 }
 #[derive(Clone, Default)]
-pub(crate) struct Dir(pub BTreeMap<String, Entry>, Option<Box<str>>);
+pub(crate) struct Dir(
+    pub BTreeMap<String, Entry>,
+    Option<Box<str>>,
+    Option<Arc<name::Map>>,
+);
 
 #[derive(Clone)]
 pub(crate) struct Leaf {
@@ -116,6 +121,12 @@ pub(crate) enum Entry {
 }
 
 impl Dir {
+    pub(crate) fn take_names(&mut self) -> name::Map {
+        self.2
+            .take()
+            .map_or_else(name::Map::new, Arc::unwrap_or_clone)
+    }
+
     fn dir(&mut self, name: String) -> &mut Self {
         let name = match self.0.get(&name) {
             Some(Entry::File(_)) => (2..)
@@ -134,13 +145,14 @@ impl Dir {
         }
     }
 
-    fn tag(&mut self, tag: &str) -> &mut Self {
-        tag.split('/')
-            .fold(self, |dir, name| dir.dir(part(name.as_ref())))
+    fn tag(&mut self, tag: &str, names: &mut name::Map) -> &mut Self {
+        tag.split('/').fold(self, |dir, part| {
+            dir.dir(name::component(part.as_ref(), names))
+        })
     }
 
-    fn step_tag(&mut self, tag: &str) -> &mut Self {
-        let dir = self.tag(tag);
+    fn step_tag(&mut self, tag: &str, names: &mut name::Map) -> &mut Self {
+        let dir = self.tag(tag, names);
         if dir.1.is_none() {
             dir.1 = Some(tag.into());
         }
@@ -161,7 +173,7 @@ impl Dir {
         content: Content,
         replace: bool,
         projection: Projection,
-    ) {
+    ) -> &mut Leaf {
         let collision = |name: &str| match self.0.get(name) {
             Some(Entry::Dir(_)) => true,
             Some(Entry::File(_)) => !replace,
@@ -176,14 +188,23 @@ impl Dir {
         } else {
             name
         };
-        self.0.insert(
-            name,
-            Entry::File(Leaf {
-                content,
-                projection,
-                scalar_tag: None,
-            }),
-        );
+        let file = Entry::File(Leaf {
+            content,
+            projection,
+            scalar_tag: None,
+        });
+        use std::collections::btree_map::Entry as Slot;
+        let entry = match self.0.entry(name) {
+            Slot::Occupied(mut slot) => {
+                slot.insert(file);
+                slot.into_mut()
+            }
+            Slot::Vacant(slot) => slot.insert(file),
+        };
+        let Entry::File(leaf) = entry else {
+            unreachable!()
+        };
+        leaf
     }
 
     fn step_file(&mut self, name: String, content: Content, replace: bool, step: i64) {
@@ -198,52 +219,19 @@ impl Dir {
             step,
         );
     }
-}
 
-pub(crate) fn part(name: &OsStr) -> String {
-    if name.is_empty() {
-        return "~empty".into();
-    }
-    if let Some(text) = name.to_str() {
-        if matches!(text, "." | ".." | ".tboardfs-names.json") {
-            return format!("%2E{}", text[1..].replace('.', "%2E"));
-        }
-        let mut encoded = String::with_capacity(text.len().min(220));
-        for ch in text.chars() {
-            if ch <= '\u{1f}' || matches!(ch, '\u{7f}' | '\\' | '/' | '%' | '~') {
-                write!(encoded, "%{:02X}", ch as u32).expect("formatting a string");
-            } else {
-                encoded.push(ch);
+    fn retain_steps_before(&mut self, limit: i64) {
+        self.0.retain(|_, entry| match entry {
+            Entry::Dir(dir) => {
+                dir.retain_steps_before(limit);
+                !dir.0.is_empty()
             }
-        }
-        fit(encoded)
-    } else {
-        let bytes = name.as_encoded_bytes();
-        let mut encoded = String::with_capacity(bytes.len());
-        for &byte in bytes {
-            match byte {
-                b' '..=b'~' if !matches!(byte, b'\\' | b'/' | b'%' | b'~') => {
-                    encoded.push(byte.into())
-                }
-                _ => write!(encoded, "%{byte:02X}").expect("formatting a string"),
-            }
-        }
-        fit(encoded)
+            Entry::File(leaf) => match leaf.projection {
+                Projection::Step(step) => step < limit,
+                _ => true,
+            },
+        });
     }
-}
-
-fn fit(mut name: String) -> String {
-    if name.len() > 220 {
-        let mut hash = DefaultHasher::new();
-        name.hash(&mut hash);
-        let mut end = 203;
-        while !name.is_char_boundary(end) {
-            end -= 1;
-        }
-        name.truncate(end);
-        write!(name, "~{:016x}", hash.finish()).expect("formatting a string");
-    }
-    name
 }
 
 fn supported_tag(tag: &str) -> bool {
@@ -325,7 +313,7 @@ fn audio_ext(data: &[u8]) -> &'static str {
 #[derive(Clone)]
 struct Series {
     rows: Vec<Row>,
-    dtypes: Dtypes,
+    groups: Vec<(usize, Dtype)>,
     shard: usize,
     shard_dtype: Dtype,
     mixed: bool,
@@ -335,7 +323,7 @@ impl Series {
     fn new(row: Row, dtype: Dtype, shard: usize) -> Self {
         Self {
             rows: vec![row],
-            dtypes: Dtypes::default(),
+            groups: Vec::new(),
             shard,
             shard_dtype: dtype,
             mixed: false,
@@ -344,7 +332,9 @@ impl Series {
 
     fn push(&mut self, row: Row, dtype: Dtype, shard: usize) {
         if self.shard != shard {
-            self.finish_shard();
+            if self.rows.len() > self.previous_rows() {
+                self.groups.push((self.rows.len(), self.shard_type()));
+            }
             self.shard = shard;
             self.shard_dtype = dtype;
             self.mixed = false;
@@ -353,11 +343,46 @@ impl Series {
         self.rows.push(row);
     }
 
-    fn finish_shard(&mut self) {
-        self.dtypes.add(if self.mixed {
+    fn previous_rows(&self) -> usize {
+        self.groups.last().map_or(0, |&(end, _)| end)
+    }
+
+    fn shard_type(&self) -> Dtype {
+        if self.mixed {
             Dtype::F64
         } else {
             self.shard_dtype
+        }
+    }
+
+    fn dtype(&self) -> Dtype {
+        let mut dtypes = Dtypes::default();
+        for &(_, dtype) in &self.groups {
+            dtypes.add(dtype);
+        }
+        if self.rows.len() > self.previous_rows() {
+            dtypes.add(self.shard_type());
+        }
+        dtypes.common()
+    }
+
+    fn retain_before(&mut self, limit: i64) {
+        let mut groups = self.groups.iter_mut().peekable();
+        let (mut seen, mut kept) = (0, 0);
+        self.rows.retain(|row| {
+            let keep = row.step < limit;
+            kept += usize::from(keep);
+            seen += 1;
+            if groups.peek().is_some_and(|group| group.0 == seen) {
+                groups.next().expect("matching scalar group").0 = kept;
+            }
+            keep
+        });
+        let mut prev = 0;
+        self.groups.retain(|&(end, _)| {
+            let keep = end != prev;
+            prev = end;
+            keep
         });
     }
 }
@@ -400,9 +425,49 @@ struct Index {
     meta_graphs: Vec<Span>,
     meshes: BTreeMap<(String, i64), Arc<mesh::Group>>,
     hparams: Hparams,
-    layout: Option<Vec<u8>>,
+    layouts: Vec<(i64, Arc<Vec<u8>>)>,
     metadata: event::RunMetadata,
+    version: f64,
+    names: name::Map,
 }
+
+impl Index {
+    fn purge(&mut self, step: i64, shard: usize) {
+        self.dir.0.retain(|name, entry| {
+            if matches!(name.as_str(), "raw" | "graphs") {
+                return true;
+            }
+            let Entry::Dir(dir) = entry else {
+                return true;
+            };
+            dir.retain_steps_before(step);
+            !dir.0.is_empty()
+        });
+        self.scalars.retain(|_, series| {
+            series.retain_before(step);
+            !series.rows.is_empty() || series.shard == shard
+        });
+        self.histograms.retain(|_, series| {
+            series.split_off(&step);
+            !series.is_empty()
+        });
+        self.fallbacks.retain(|(_, _, _, time), _| *time < step);
+        self.embedded.retain(|_, files| {
+            files.retain(|_, (time, _)| *time < step);
+            !files.is_empty()
+        });
+        self.meshes.retain(|(_, time), _| *time < step);
+        self.hparams.purge(step);
+        self.layouts.retain(|(time, _)| *time < step);
+    }
+
+    fn layout(&mut self, step: i64, layout: Vec<u8>) {
+        if self.layouts.last().is_none_or(|(time, _)| step < *time) {
+            self.layouts.push((step, Arc::new(layout)));
+        }
+    }
+}
+
 fn rebind_source(index: &mut Index, old: &Arc<Source>, new: &Arc<Source>) {
     fn bind(content: &mut Content, old: &Arc<Source>, new: &Arc<Source>) {
         match content {
@@ -582,9 +647,11 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
         meta_graphs,
         meshes,
         hparams,
-        layout,
-        metadata: _,
+        layouts,
+        mut names,
+        ..
     } = index.clone();
+    scalars.retain(|_, series| !series.rows.is_empty());
     let markers = markers(&mut scalars);
     let breakdown = options.epoch_breakdown && !markers.is_empty();
     let metrics = scalars.iter().filter_map(|(tag, series)| {
@@ -592,15 +659,15 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
             .rows
             .iter()
             .max_by_key(|row| row.step)
-            .map(|row| (tag.as_str(), series.dtypes.common().cast(row.value)))
+            .map(|row| (tag.as_str(), series.dtype().cast(row.value)))
     });
     if let Some(json) = hparams.render(metrics) {
         dir.dir("hparams".into())
             .file("hparams.json".into(), Content::Bytes(Arc::new(json)));
     }
-    if let Some(json) = layout {
+    if let Some((_, json)) = layouts.into_iter().next() {
         dir.dir("custom_scalars".into())
-            .file("layout.json".into(), Content::Bytes(Arc::new(json)));
+            .file("layout.json".into(), Content::Bytes(json));
     }
     if !scalars.is_empty() {
         write_scalars(
@@ -609,15 +676,23 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
             &markers,
             &options.scalars,
             breakdown,
+            &mut names,
         )?;
     }
     let digits = options.step_digits;
-    write_histograms(&mut dir, histograms, &markers, &options.histograms, digits)?;
+    write_histograms(
+        &mut dir,
+        histograms,
+        &markers,
+        &options.histograms,
+        digits,
+        &mut names,
+    )?;
     write_graphs(&mut dir, graphs, meta_graphs)?;
     for ((tag, step), group) in meshes {
         match group.render() {
             Ok(files) if !files.is_empty() => {
-                let dir = dir.dir("meshes".into()).step_tag(&tag);
+                let dir = dir.dir("meshes".into()).step_tag(&tag, &mut names);
                 let stem = format!("{step:0digits$}");
                 for (ext, bytes) in files {
                     dir.step_bytes(&stem, ext, bytes, step);
@@ -627,18 +702,39 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
             Err(err) => eprintln!("tboardfs-rust: mesh {tag:?} at step {step}: {err}"),
         }
     }
+    let geometry: BTreeMap<_, _> = assets
+        .iter()
+        .filter(|asset| asset.tab == "open3d")
+        .filter_map(|asset| Some((asset.parts.last()?.as_os_str(), asset.source.len)))
+        .collect();
     for ((tab, plugin, tag, step), json) in fallbacks {
+        let open3d = plugin.as_deref() == Some("Open3D");
         let tab = dir.dir(tab.into());
         let parent = match plugin {
-            Some(plugin) => tab.dir(plugin),
+            Some(plugin) => tab.dir(name::component(plugin.as_ref(), &mut names)),
             None => tab,
-        };
-        parent
-            .step_tag(&tag)
-            .step_bytes(&format!("{step:0digits$}"), "json", json, step);
+        }
+        .step_tag(&tag, &mut names);
+        let stem = format!("{step:0digits$}");
+        let manifest = open3d
+            .then(|| {
+                open3d::manifest(&json, step, |name, end| {
+                    let name = OsStr::new(name);
+                    geometry.get(name).filter(|&&len| end <= len)?;
+                    Some(format!(
+                        "plugins/Open3D/~assets/{}",
+                        name::component(name, &mut names)
+                    ))
+                })
+            })
+            .flatten();
+        if let Some(manifest) = manifest {
+            parent.step_bytes(&stem, "manifest.json", manifest, step);
+        }
+        parent.step_bytes(&stem, "json", json, step);
     }
     for (tag, files) in embedded {
-        let dir = dir.dir("tensors".into()).step_tag(&tag);
+        let dir = dir.dir("tensors".into()).step_tag(&tag, &mut names);
         for (mut name, (step, span)) in files {
             if matches!(dir.0.get(&name), Some(Entry::File(_))) {
                 let dot = name.rfind('.').expect("embedded file has an extension");
@@ -656,12 +752,12 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
             dir.dir(asset.tab.into())
         };
         for part_name in &asset.parts[..asset.parts.len().saturating_sub(1)] {
-            parent = parent.dir(part(part_name.as_os_str()));
+            parent = parent.dir(name::component(part_name.as_os_str(), &mut names));
         }
-        let name = asset
-            .parts
-            .last()
-            .map_or_else(|| "asset".into(), |name| part(name.as_os_str()));
+        let name = asset.parts.last().map_or_else(
+            || "asset".into(),
+            |name| name::component(name.as_os_str(), &mut names),
+        );
         let len = asset.source.len;
         parent.file(
             name,
@@ -687,6 +783,9 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
     }
     if breakdown {
         epoch::add(&mut dir, &markers);
+    }
+    if !names.is_empty() {
+        dir.2 = Some(Arc::new(names));
     }
     Ok(dir)
 }
@@ -737,7 +836,12 @@ fn index_shard(
         first,
     } = live;
     let mut malformed = 0;
-    let name = part(shard.path.file_name().expect("event file name"));
+    let name = options.raw.then(|| {
+        name::component(
+            shard.path.file_name().expect("event file name"),
+            &mut index.names,
+        )
+    });
     let digits = options.step_digits;
     let profiles = OnceCell::new();
     let scan = record::scan_from(&source.file, start, source.len, |batch| {
@@ -749,7 +853,7 @@ fn index_shard(
             },
             |(frame, event)| {
                 *checkpoint = Some(frame.checkpoint());
-                if options.raw {
+                if let Some(name) = &name {
                     index.dir.dir("raw".into()).dir(name.clone()).file(
                         format!("{:020}.tfrecord", frame.offset),
                         Content::Span(Span {
@@ -768,6 +872,13 @@ fn index_shard(
                     io::Error::new(io::ErrorKind::InvalidData, "metadata replay failed")
                 })?;
                 let step = event.step;
+                match event.control {
+                    Some(event::Control::Version(version)) => index.version = version,
+                    Some(event::Control::Start) if index.version >= 2.0 => {
+                        index.purge(step, shard_id);
+                    }
+                    _ => {}
+                }
                 let time = event.wall_time;
                 let step_stem = OnceCell::new();
                 let stem = || step_stem.get_or_init(|| format!("{step:0digits$}")).as_str();
@@ -801,7 +912,7 @@ fn index_shard(
                                     ("run_metadata.pb", "pb", graph, profile)
                                 }
                             };
-                            let dir = index.dir.dir("graphs".into()).step_tag(tag);
+                            let dir = index.dir.dir("graphs".into()).step_tag(tag, &mut index.names);
                             let native_name = if graph_names.insert((tag, step, native)) {
                                 format!("{}.{native}", stem())
                             } else {
@@ -872,7 +983,7 @@ fn index_shard(
                                 };
                                 files.insert(name, (step, span));
                             } else {
-                                index.dir.dir(tab.into()).step_tag(tag).step_file(
+                                index.dir.dir(tab.into()).step_tag(tag, &mut index.names).step_file(
                                     name,
                                     Content::Span(span),
                                     true,
@@ -896,7 +1007,7 @@ fn index_shard(
                             steps.entry(step).or_default().push(observation);
                         }
                         Item::PrCurve { tag, array } if supported_tag(tag) => {
-                            let dir = index.dir.dir("pr_curves".into()).step_tag(tag);
+                            let dir = index.dir.dir("pr_curves".into()).step_tag(tag, &mut index.names);
                             for (format, bytes) in pr_curve::render(&array)? {
                                 dir.step_bytes(stem(), format.ext(), bytes, step);
                             }
@@ -913,7 +1024,7 @@ fn index_shard(
                                 }
                                 data => NpyBody::Bytes(Arc::new(data.into_owned())),
                             };
-                            let dir = index.dir.dir("tensors".into()).step_tag(tag);
+                            let dir = index.dir.dir("tensors".into()).step_tag(tag, &mut index.names);
                             if let Some(json) = json {
                                 dir.step_bytes(stem(), "json", json, step);
                             } else {
@@ -932,7 +1043,7 @@ fn index_shard(
                                 TextKind::Tensor => "tensors",
                                 TextKind::PrCurve => "pr_curves",
                             };
-                            let dir = index.dir.dir(tab.into()).step_tag(tag);
+                            let dir = index.dir.dir(tab.into()).step_tag(tag, &mut index.names);
                             match kind {
                                 TextKind::PrCurve => {
                                     for (format, bytes) in pr_curve::render_strings(&array)? {
@@ -966,12 +1077,12 @@ fn index_shard(
                             Arc::make_mut(index.meshes.entry((tag, step)).or_default())
                                 .push(part, array.into_owned());
                         }
-                        Item::Hparams(content) => index.hparams.add(content.as_ref()),
-                        Item::Layout(layout) => { index.layout.get_or_insert(layout); }
+                        Item::Hparams(content) => index.hparams.add(step, content.as_ref()),
+                        Item::Layout(layout) => index.layout(step, layout),
                         Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
                             let tab = event::plugin_tab(&plugin);
                             let plugin = (tab == "plugins")
-                                .then(|| part(OsStr::new(plugin.as_ref())));
+                                .then(|| plugin.into_owned());
                             index.fallbacks.insert((tab, plugin, tag.to_owned(), step), json);
                         }
                         _ => {}
@@ -1005,7 +1116,6 @@ fn index_shard(
 fn markers(series: &mut Scalars) -> Markers {
     let mut markers = Markers::default();
     for (tag, series) in series {
-        series.finish_shard();
         if !series.rows.is_sorted_by_key(|row| row.step) {
             series.rows.sort_by_key(|row| row.step);
         }
@@ -1050,6 +1160,7 @@ fn write_histograms(
     markers: &Markers,
     formats: &[Format],
     digits: usize,
+    names: &mut name::Map,
 ) -> io::Result<()> {
     for (tag, steps) in histograms {
         let epoch = epochs(markers, &tag);
@@ -1059,7 +1170,7 @@ fn write_histograms(
                 .into_iter()
                 .zip(histogram::tables(step, epoch(step), &observations))
             {
-                let dir = dir.dir(kind.into()).step_tag(&tag);
+                let dir = dir.dir(kind.into()).step_tag(&tag, names);
                 for &format in formats {
                     dir.step_file(
                         format!("{stem}.{}", format.ext()),
@@ -1080,6 +1191,7 @@ fn write_scalars(
     markers: &Markers,
     formats: &[Format],
     breakdown: bool,
+    names: &mut name::Map,
 ) -> io::Result<()> {
     for (tag, rows) in series {
         let sorted_rows = &rows.rows;
@@ -1088,11 +1200,12 @@ fn write_scalars(
             .rsplit_once('/')
             .map_or((None, tag.as_str()), |(parent, leaf)| (Some(parent), leaf));
         let parent = match parent {
-            Some(parent) => dir.tag(parent),
+            Some(parent) => dir.tag(parent, names),
             None => &mut *dir,
         };
-        let name = part(leaf.as_ref());
-        let dtype = rows.dtypes.common();
+        let name = name::component(leaf.as_ref(), names);
+        let tag: Arc<str> = Arc::from(tag.as_str());
+        let dtype = rows.dtype();
         let ranges = if breakdown {
             epoch::ranges(sorted_rows, &epoch)
         } else {
@@ -1120,15 +1233,14 @@ fn write_scalars(
                         .collect::<io::Result<_>>()?,
                 ),
             };
-            parent.store_leaf(
-                format!("{name}.{}", format.ext()),
-                content,
-                false,
-                projection,
-            );
-            if let Some(Entry::File(leaf)) = parent.0.get_mut(&format!("{name}.{}", format.ext())) {
-                leaf.scalar_tag = Some(Arc::from(tag.as_str()));
+            let ext = format.ext();
+            let mut path = format!("{name}.{ext}");
+            if path.len() > 255 {
+                path = name::fit(path, OsStr::new(&format!("{leaf}.{ext}")), names);
             }
+            parent
+                .store_leaf(path, content, false, projection)
+                .scalar_tag = Some(tag.clone());
         }
     }
     Ok(())
@@ -1143,15 +1255,4 @@ fn epoch_id(value: Number) -> Option<i64> {
         }
         _ => None,
     }
-}
-
-pub(crate) fn run_name(path: &Path) -> impl Iterator<Item = String> + '_ {
-    path.iter().map(|name| match name.to_str() {
-        Some(
-            "images" | "videos" | "scalars" | "histograms" | "distributions" | "pr_curves" | "raw",
-        ) => {
-            format!("~{}", name.to_string_lossy())
-        }
-        _ => part(name),
-    })
 }

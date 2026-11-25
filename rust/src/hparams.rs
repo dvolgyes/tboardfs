@@ -1,22 +1,30 @@
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 use crate::event::{Number, Wire};
 
 type Object = Map<std::string::String, Value>;
+type Session<'a> = (Option<&'a Value>, Option<&'a Value>);
+
+#[derive(Clone)]
+struct Record {
+    step: i64,
+    cost: usize,
+    value: Option<(u32, Arc<Value>)>,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct Hparams {
     cost: usize,
-    seen: bool,
-    experiment: Option<Value>,
-    sessions: Vec<(Option<Value>, Option<Value>)>,
+    records: Vec<Record>,
 }
 
 impl Hparams {
-    pub(crate) fn add(&mut self, content: &[u8]) {
+    pub(crate) fn add(&mut self, step: i64, content: &[u8]) {
+        let size = content.len().saturating_add(64);
         let Some(cost) = self
             .cost
-            .checked_add(content.len().saturating_add(64))
+            .checked_add(size)
             .filter(|&cost| cost <= 16 * 1024 * 1024)
         else {
             return;
@@ -24,19 +32,46 @@ impl Hparams {
         let Some(record) = Self::parse(content) else {
             return;
         };
+        self.records.push(Record {
+            step,
+            cost: size,
+            value: record.map(|(tag, value)| (tag, Arc::new(value))),
+        });
         self.cost = cost;
-        self.seen = true;
-        match record {
-            Some((18, value)) => {
-                self.experiment.get_or_insert(value);
+    }
+
+    pub(crate) fn purge(&mut self, step: i64) {
+        self.records.retain(|record| {
+            if record.step < step {
+                true
+            } else {
+                self.cost -= record.cost;
+                false
             }
-            Some((26, value)) => self.sessions.push((Some(value), None)),
-            Some((34, value)) => match self.sessions.last_mut() {
-                Some((_, end @ None)) => *end = Some(value),
-                _ => self.sessions.push((None, Some(value))),
-            },
-            _ => {}
+        });
+    }
+
+    fn sessions(&self) -> (Option<&Value>, Vec<Session<'_>>) {
+        let mut experiment = None;
+        let mut sessions = Vec::new();
+        for record in &self.records {
+            let Some((tag, value)) = &record.value else {
+                continue;
+            };
+            let value = value.as_ref();
+            match tag {
+                18 => {
+                    experiment.get_or_insert(value);
+                }
+                26 => sessions.push((Some(value), None)),
+                34 => match sessions.last_mut() {
+                    Some((_, end @ None)) => *end = Some(value),
+                    _ => sessions.push((None, Some(value))),
+                },
+                _ => {}
+            }
         }
+        (experiment, sessions)
     }
 
     fn parse(content: &[u8]) -> Option<Option<(u32, Value)>> {
@@ -66,11 +101,12 @@ impl Hparams {
         &self,
         metrics: impl Iterator<Item = (&'a str, Number)>,
     ) -> Option<Vec<u8>> {
-        if !self.seen {
+        if self.records.is_empty() {
             return None;
         }
+        let (experiment, sessions) = self.sessions();
         let metrics: std::collections::BTreeMap<_, _> = metrics.collect();
-        let output_metrics: std::collections::BTreeMap<_, _> = if let Some(exp) = &self.experiment {
+        let output_metrics: std::collections::BTreeMap<_, _> = if let Some(exp) = experiment {
             exp.get("metric_infos")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -98,19 +134,19 @@ impl Hparams {
                 .collect()
         };
         let empty = Value::Object(Object::new());
-        let first_start = self.sessions.iter().find_map(|(start, _)| start.as_ref());
-        let first_end = self.sessions.iter().find_map(|(_, end)| end.as_ref());
+        let first_start = sessions.iter().find_map(|&(start, _)| start);
+        let first_end = sessions.iter().find_map(|&(_, end)| end);
         let mut output = b"{\"experiment\":".to_vec();
-        serde_json::to_writer(&mut output, self.experiment.as_ref().unwrap_or(&empty)).ok()?;
+        serde_json::to_writer(&mut output, experiment.unwrap_or(&empty)).ok()?;
         output.extend_from_slice(b",");
         write_session(&mut output, first_start, first_end, &empty)?;
         output.extend_from_slice(b",\"sessions\":[");
-        for (index, (start, end)) in self.sessions.iter().enumerate() {
+        for (index, &(start, end)) in sessions.iter().enumerate() {
             if index != 0 {
                 output.push(b',');
             }
             output.push(b'{');
-            write_session(&mut output, start.as_ref(), end.as_ref(), &empty)?;
+            write_session(&mut output, start, end, &empty)?;
             output.push(b'}');
         }
         output.extend_from_slice(b"],\"metrics\":");

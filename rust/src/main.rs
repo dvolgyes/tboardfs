@@ -8,6 +8,8 @@ mod hparams;
 mod keras_graph;
 mod mesh;
 mod mount;
+mod name;
+mod open3d;
 mod pr_curve;
 mod profile_text;
 mod record;

@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fuser::{Errno, FileHandle, FileType, Generation, INodeNo};
 
 use super::live::Local;
+use crate::name;
 use crate::view::{Content, Dir, Entry};
 
 type Listing = Vec<(String, INodeNo)>;
@@ -123,10 +124,6 @@ impl Tree {
             .expect("source directory")
     }
 
-    pub(super) fn active(&self, ino: INodeNo) -> bool {
-        self.get(ino).is_ok_and(|node| node.link == Link::Attached)
-    }
-
     pub(super) fn visible(&self, mut ino: INodeNo) -> Result<&Node, Errno> {
         let target = self.get(ino)?;
         let mut node = target;
@@ -191,7 +188,11 @@ impl Tree {
         Arc::unwrap_or_clone(old)
     }
 
-    pub(super) fn source_dir(&mut self, parent: INodeNo, name: String, local: Local) -> INodeNo {
+    pub(super) fn source_dir(&mut self, parent: INodeNo, mut local: Local) -> INodeNo {
+        let mut shortened = name::Map::new();
+        local.base = name::component(local.raw_name(), &mut shortened);
+        let is_shortened = !shortened.is_empty();
+        local.shortened = is_shortened;
         let ino = self.push(
             parent,
             parent,
@@ -203,24 +204,69 @@ impl Tree {
         );
         self.node(ino).owner = ino;
         let mut list = self.replace(parent);
-        let name = vacant(name, &list);
-        let pos = list
-            .binary_search_by(|entry| entry.0.cmp(&name))
-            .unwrap_err();
-        list.insert(pos, (name, ino));
+        self.insert_source(&mut list, ino);
+        if is_shortened {
+            self.local(parent).shortened_children += 1;
+            self.insert_name_map(parent, &mut list);
+        }
         self.folder(parent).children = Some(Arc::new(list));
         ino
+    }
+
+    fn insert_source(&mut self, list: &mut Listing, ino: INodeNo) {
+        let (name, pos) = vacant(self.local(ino).base.clone(), list);
+        list.insert(pos, (name, ino));
+    }
+
+    fn insert_name_map(&mut self, parent: INodeNo, list: &mut Listing) {
+        let position = list.binary_search_by(|entry| entry.0.as_str().cmp(name::FILE));
+        let index = match position {
+            Ok(index) => {
+                self.detach(list.remove(index).1);
+                index
+            }
+            Err(index) => index,
+        };
+        let local = self.local(parent);
+        let data = if local.shortened_children == 0 {
+            if local.names.is_empty() {
+                return;
+            }
+            name::render(&local.names)
+        } else {
+            let mut names = local.names.clone();
+            for (_, child) in list.iter() {
+                if let Some(local) = self
+                    .get(*child)
+                    .and_then(Node::folder)
+                    .ok()
+                    .and_then(|folder| folder.local.as_deref())
+                    .filter(|local| local.shortened)
+                {
+                    names.insert(local.base.clone(), local.raw_name().to_os_string());
+                }
+            }
+            name::render(&names)
+        };
+        let data = Content::Bytes(Arc::new(data));
+        let ino = self.push(parent, parent, Data::File(data), UNIX_EPOCH);
+        list.insert(index, (name::FILE.to_owned(), ino));
     }
 
     pub(super) fn remove(&mut self, ino: INodeNo) {
         let parent = self.node(ino).parent;
         let mut list = self.replace(parent);
         list.retain(|(_, child)| *child != ino);
+        if self.local(ino).shortened {
+            self.local(parent).shortened_children -= 1;
+            self.insert_name_map(parent, &mut list);
+        }
         self.folder(parent).children = (!list.is_empty()).then(|| Arc::new(list));
         self.detach(ino);
     }
 
-    pub(super) fn publish(&mut self, owner: INodeNo, dir: Dir, modified: SystemTime) {
+    pub(super) fn publish(&mut self, owner: INodeNo, mut dir: Dir, modified: SystemTime) {
+        self.local(owner).names = dir.take_names();
         let mut pending = vec![(owner, dir)];
         while let Some((parent, dir)) = pending.pop() {
             let old = self.replace(parent);
@@ -231,7 +277,7 @@ impl Tree {
             for (name, ino) in old {
                 let node = self.get(ino).expect("live child");
                 if node.owner == ino {
-                    physical.push((name, ino));
+                    physical.push(ino);
                     continue;
                 }
                 while entries.peek().is_some_and(|(next, _)| *next < name) {
@@ -257,12 +303,14 @@ impl Tree {
                 let ino = self.entry(parent, owner, entry, modified, &mut pending);
                 children.push((name, ino));
             }
-            for (name, ino) in physical {
-                let name = vacant(name, &children);
-                let pos = children
-                    .binary_search_by(|entry| entry.0.cmp(&name))
-                    .unwrap_err();
-                children.insert(pos, (name, ino));
+            if parent == owner {
+                for ino in physical {
+                    self.insert_source(&mut children, ino);
+                }
+                let local = self.local(parent);
+                if !local.names.is_empty() || local.shortened_children != 0 {
+                    self.insert_name_map(parent, &mut children);
+                }
             }
             self.folder(parent).children = (!children.is_empty()).then(|| Arc::new(children));
         }
@@ -367,18 +415,15 @@ impl Tree {
     }
 }
 
-fn vacant(name: String, list: &Listing) -> String {
-    let taken = |name: &str| {
-        list.binary_search_by(|entry| entry.0.as_str().cmp(name))
-            .is_ok()
-    };
-    if !taken(&name) {
-        return name;
+fn vacant(name: String, list: &Listing) -> (String, usize) {
+    let place = |name: &str| list.binary_search_by(|entry| entry.0.as_str().cmp(name));
+    if let Err(pos) = place(&name) {
+        return (name, pos);
     }
     for n in 2.. {
         let next = format!("{name}~{n}");
-        if !taken(&next) {
-            return next;
+        if let Err(pos) = place(&next) {
+            return (next, pos);
         }
     }
     unreachable!()
@@ -396,7 +441,7 @@ mod tests {
         let root = INodeNo::ROOT;
         let now = Instant::now();
         let mut tree = Tree::new(Local::new(PathBuf::new(), now));
-        let old = tree.source_dir(root, "run".into(), Local::new("run".into(), now));
+        let old = tree.source_dir(root, Local::new("run".into(), now));
         let old_generation = tree.get(old).unwrap().generation;
         let handle = tree.opendir(root).unwrap();
         tree.remove(old);
@@ -407,12 +452,49 @@ mod tests {
             [("run".into(), old)]
         );
 
-        let replacement = tree.source_dir(root, "run".into(), Local::new("run".into(), now));
+        let replacement = tree.source_dir(root, Local::new("run".into(), now));
         assert_ne!(replacement, old);
         tree.releasedir(root, handle);
         assert!(tree.get(old).is_err());
-        let next = tree.source_dir(root, "another".into(), Local::new("another".into(), now));
+        let next = tree.source_dir(root, Local::new("another".into(), now));
         assert_eq!(next, old);
         assert_ne!(tree.get(next).unwrap().generation, old_generation);
+    }
+
+    #[test]
+    fn source_aliases_reset_and_short_names_are_published() {
+        let root = INodeNo::ROOT;
+        let now = Instant::now();
+        let mut tree = Tree::new(Local::new(PathBuf::new(), now));
+        let images = tree.source_dir(root, Local::new("images".into(), now));
+        let scalars = tree.source_dir(root, Local::new("scalars".into(), now));
+        assert_eq!(tree.folder(root).child(OsStr::new("images")), Some(images));
+        assert_eq!(
+            tree.folder(root).child(OsStr::new("scalars")),
+            Some(scalars)
+        );
+
+        let long_name = "x%".repeat(100);
+        let long = tree.source_dir(root, Local::new(long_name.into(), now));
+        assert!(tree.folder(root).child(OsStr::new(name::FILE)).is_some());
+        tree.remove(long);
+        assert!(tree.folder(root).child(OsStr::new(name::FILE)).is_none());
+        let mut typed_tree = Tree::new(Local::new(PathBuf::new(), now));
+        let typed = typed_tree.push(root, root, Data::File(Content::Static(b"")), UNIX_EPOCH);
+        typed_tree.folder(root).children = Some(Arc::new(vec![("images".into(), typed)]));
+        let source = typed_tree.source_dir(root, Local::new("images".into(), now));
+        assert_eq!(
+            typed_tree.folder(root).child(OsStr::new("images")),
+            Some(typed)
+        );
+        assert_eq!(
+            typed_tree.folder(root).child(OsStr::new("images~2")),
+            Some(source)
+        );
+        typed_tree.publish(root, Dir::default(), UNIX_EPOCH);
+        assert_eq!(
+            typed_tree.folder(root).child(OsStr::new("images")),
+            Some(source)
+        );
     }
 }

@@ -11,6 +11,10 @@ use crate::text::Strings;
 #[path = "tensor_fallback.rs"]
 mod fallback;
 
+mod control;
+
+pub(crate) use control::Control;
+
 const MAX_ITEMS: usize = 65_536;
 const MAX_GROUP_DEPTH: u8 = 16;
 const DT_STRING: u32 = 7;
@@ -23,6 +27,7 @@ const MAX_GENERATED_TENSOR_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) struct Event<'a> {
     pub step: i64,
     pub wall_time: f64,
+    pub control: Option<Control>,
     pub items: Vec<Item<'a>>,
     pub has_values: bool,
     metadata: MetadataHints<'a>,
@@ -476,6 +481,23 @@ impl RunMetadata {
 
 type Inherited<'frame, 'binding> = &'binding [(&'frame [u8], Binding<'binding>)];
 
+#[derive(Default)]
+enum EventPayload<'a> {
+    #[default]
+    None,
+    Summary,
+    Version(&'a str),
+    Graph {
+        meta: bool,
+        data: &'a [u8],
+    },
+    Session(i32),
+    Tagged {
+        tag: &'a str,
+        data: &'a [u8],
+    },
+}
+
 struct Budget {
     histogram_budget: usize,
     pr_budget: usize,
@@ -503,9 +525,11 @@ fn decode_projection<'a>(
     let mut wire = Wire::new(data);
     let mut budget = Budget::default();
     let mut ordinal = 0;
+    let mut payload = EventPayload::None;
     let mut event = Event {
         step: 0,
         wall_time: 0.0,
+        control: None,
         items: Vec::new(),
         has_values: false,
         metadata: MetadataHints::default(),
@@ -514,42 +538,95 @@ fn decode_projection<'a>(
         match tag {
             9 => event.wall_time = f64::from_bits(wire.fixed64()?),
             16 => event.step = wire.varint()? as i64,
-            42 => summary(
-                wire.bytes()?,
-                &mut event.items,
-                &mut event.has_values,
-                &mut budget,
-                &mut event.metadata,
-                &mut inherited,
-                &mut ordinal,
-            )?,
+            42 => {
+                if !matches!(payload, EventPayload::Summary) {
+                    event.items.clear();
+                    event.metadata.first = None;
+                    event.metadata.rest.clear();
+                    ordinal = 0;
+                    budget = Budget::default();
+                    event.has_values = false;
+                }
+                summary(
+                    wire.bytes()?,
+                    &mut event.items,
+                    &mut event.has_values,
+                    &mut budget,
+                    &mut event.metadata,
+                    &mut inherited,
+                    &mut ordinal,
+                )?;
+                payload = EventPayload::Summary;
+            }
             26 | 34 | 50 | 58 | 66 | 74 => {
                 let data = wire.bytes()?;
+                payload = match tag {
+                    26 => EventPayload::Version(std::str::from_utf8(data)?),
+                    34 | 74 => EventPayload::Graph {
+                        meta: tag == 74,
+                        data,
+                    },
+                    50 => {
+                        control::validate_message(data)?;
+                        EventPayload::None
+                    }
+                    58 => {
+                        let status = match payload {
+                            EventPayload::Session(status) => status,
+                            _ => 0,
+                        };
+                        EventPayload::Session(control::session_status(data, status)?)
+                    }
+                    66 => {
+                        let (tag, previous) = match payload {
+                            EventPayload::Tagged { tag, data } => (tag, data),
+                            _ => ("", &data[..0]),
+                        };
+                        tagged_metadata(data, tag, previous)?
+                    }
+                    _ => unreachable!(),
+                };
                 event.items.clear();
                 event.metadata.first = None;
                 event.metadata.rest.clear();
                 ordinal = 0;
-                if matches!(tag, 34 | 74) {
-                    event.items.push(Item::Graph {
-                        meta: tag == 74,
-                        data,
-                    });
-                } else if tag == 66 {
-                    event.items.push(tagged_metadata(data)?);
-                }
                 budget = Budget::default();
-                event.has_values = tag == 66;
+                event.has_values = false;
             }
+            82 => control::validate_message(wire.bytes()?)?,
             _ => wire.skip(tag, 0)?,
         }
+    }
+    match payload {
+        EventPayload::Summary => {}
+        EventPayload::Version(text) => {
+            event.control = Some(Control::Version(control::version(text)))
+        }
+        EventPayload::Session(1) => event.control = Some(Control::Start),
+        EventPayload::Graph { meta, data } => event.items.push(Item::Graph { meta, data }),
+        EventPayload::Tagged { tag, data } => {
+            event.items.push(Item::GraphSummary {
+                kind: GraphKind::Run {
+                    graph: false,
+                    profile: true,
+                },
+                tag,
+                data,
+                value_ordinal: 0,
+            });
+            event.has_values = true;
+        }
+        EventPayload::None | EventPayload::Session(_) => {}
     }
     Ok(event)
 }
 
-fn tagged_metadata(data: &[u8]) -> Result<Item<'_>> {
+fn tagged_metadata<'a>(
+    data: &'a [u8],
+    mut tag: &'a str,
+    mut payload: &'a [u8],
+) -> Result<EventPayload<'a>> {
     let mut wire = Wire::new(data);
-    let mut tag = "";
-    let mut payload = &data[..0];
     while let Some(field) = wire.next()? {
         match field {
             10 => tag = wire.string()?,
@@ -557,15 +634,7 @@ fn tagged_metadata(data: &[u8]) -> Result<Item<'_>> {
             _ => wire.skip(field, 0)?,
         }
     }
-    Ok(Item::GraphSummary {
-        kind: GraphKind::Run {
-            graph: false,
-            profile: true,
-        },
-        tag,
-        data: payload,
-        value_ordinal: 0,
-    })
+    Ok(EventPayload::Tagged { tag, data: payload })
 }
 
 fn summary<'a>(
@@ -2340,6 +2409,72 @@ mod tests {
         let event = decode(&data).unwrap();
         assert!(event.items.is_empty());
         assert!(!event.has_values);
+    }
+    #[test]
+    fn repeated_summary_messages_merge_and_final_oneof_wins() {
+        let mut first = bytes_field(1, b"first");
+        first.push(21);
+        first.extend(1.0f32.to_bits().to_le_bytes());
+        let mut second = bytes_field(1, b"second");
+        second.push(21);
+        second.extend(2.0f32.to_bits().to_le_bytes());
+        let mut data = scalar_event(&first);
+        data.extend(bytes_field(5, &bytes_field(1, &second)));
+        let event = decode(&data).unwrap();
+        assert_eq!(event.items.len(), 2);
+
+        data.extend(bytes_field(3, b"brain.Event:2"));
+        let event = decode(&data).unwrap();
+        assert!(event.items.is_empty());
+        assert!(!event.has_values);
+        assert_eq!(event.control, Some(Control::Version(2.0)));
+    }
+
+    #[test]
+    fn file_version_uses_python_suffix_and_float_fallback() {
+        let mut data = bytes_field(3, b"prefix brain.Event:2");
+        data.extend(bytes_field(3, b"not-a-version"));
+        let event = decode(&data).unwrap();
+        assert_eq!(event.control, Some(Control::Version(-1.0)));
+
+        let data = bytes_field(3, b"2");
+        let event = decode(&data).unwrap();
+        assert_eq!(event.control, Some(Control::Version(2.0)));
+        assert_eq!(decode(&[]).unwrap().control, None);
+    }
+
+    #[test]
+    fn session_log_status_merges_and_requires_final_start() {
+        let start = [8, 1];
+        let mut data = bytes_field(7, &start);
+        data.extend(bytes_field(7, &[]));
+        let event = decode(&data).unwrap();
+        assert_eq!(event.step, 0);
+        assert_eq!(event.control, Some(Control::Start));
+
+        data.extend(bytes_field(7, &[8, 2]));
+        assert_eq!(decode(&data).unwrap().control, None);
+
+        let mut data = bytes_field(7, &start);
+        data.extend(bytes_field(7, &[8, 9]));
+        assert_eq!(decode(&data).unwrap().control, Some(Control::Start));
+    }
+
+    #[test]
+    fn malformed_control_messages_are_rejected() {
+        assert!(decode(&bytes_field(3, &[0xff])).is_err());
+        assert!(decode(&bytes_field(7, &[8])).is_err());
+        for field in [6, 8, 10] {
+            assert!(decode(&bytes_field(field, &[10])).is_err());
+            assert!(decode(&bytes_field(field, &[10, 0])).is_ok());
+        }
+    }
+
+    #[test]
+    fn empty_event_defaults_step_and_control() {
+        let event = decode(&[]).unwrap();
+        assert_eq!(event.step, 0);
+        assert_eq!(event.control, None);
     }
     fn f64_field(number: u32, values: &[f64], packed: bool) -> Vec<u8> {
         if packed {

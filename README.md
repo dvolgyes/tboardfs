@@ -124,13 +124,18 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Precision-recall curves expose JSON and TSV, with the original NPY array available through `--pr-curve-npy`.
 - Tensors without a usable typed view retain their TensorBoard plugin payload as JSON within the event export limit.
 - Later summary values inherit plugin metadata from the latest explicit value for the same tag in the sorted shards.
+- For version 2 and later event logs, `SessionLog.START` removes replaced rows and step files from the typed view. Raw
+  frames and graphs remain available.
 - Use `--raw` to expose exact TFRecord frames, including records with no typed export.
 - Use `--step-digits` to set the minimum width of per-step file names, not raw TFRecord offsets.
+- Virtual paths escape reserved characters and shorten long names. The mount lists the original names in
+  `.tboardfs-names.json`. A source folder gets a `~2` suffix only when its name conflicts with an existing entry.
 - The mount starts indexing the newest run in a background thread and uses four parser workers by default
   (`--index-workers N`).
 - Every directory that directly contains event files exposes `llms.txt` and `catalog.json`. Runs with a visible epoch
   view also expose `epochs.json` and `epochs.tsv`.
 - The mount exposes HParams YAML, profile and projector files, and direct Open3D `.msgpack` assets when available.
+  Open3D version 14 manifests identify geometry byte ranges and earlier step references.
 - The mount follows source symlinks across filesystems, but does not follow links back into its own mount. Projector
   text references and Open3D assets cannot follow symlinks below the run directory.
 - Access checks known logfiles in the active run every 120 seconds and scans it and its direct parent for new sources
