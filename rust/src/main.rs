@@ -1,6 +1,7 @@
 mod event;
 mod histogram;
 mod mount;
+mod pr_curve;
 mod record;
 mod source;
 mod table;
@@ -59,6 +60,8 @@ struct Args {
         help = "Replace formats for histograms and distributions: json,tsv,csv,npz"
     )]
     histogram_format: Formats,
+    #[arg(short = 'P', long, help = "Include original PR curve arrays as NPY")]
+    pr_curve_npy: bool,
 }
 
 fn run(args: Args) -> io::Result<()> {
@@ -84,6 +87,7 @@ fn run(args: Args) -> io::Result<()> {
     let options = view::Options {
         raw: args.raw,
         histograms,
+        pr_curve_npy: args.pr_curve_npy,
     };
     mount::mount(root, &mountpoint, args.index_workers.into(), options)
 }

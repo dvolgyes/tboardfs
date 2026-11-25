@@ -1,9 +1,15 @@
+use std::borrow::Cow;
+use std::fmt::Write;
+use std::io;
+
 use quick_protobuf::{BytesReader, Error, Result};
 
 const MAX_ITEMS: usize = 65_536;
 const MAX_GROUP_DEPTH: u8 = 16;
 const DT_STRING: u32 = 7;
 const MAX_REPEATED_TENSOR_BYTES: usize = 1024;
+const MAX_PR_EVENT_CELLS: usize = 65_536;
+const MAX_NUMPY_RANK: usize = 64;
 
 pub(crate) struct Event<'a> {
     pub step: i64,
@@ -26,6 +32,10 @@ pub(crate) enum Item<'a> {
         tag: &'a str,
         buckets: Vec<[f64; 3]>,
     },
+    PrCurve {
+        tag: &'a str,
+        array: Array<'a>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,6 +44,65 @@ pub(crate) enum Number {
     Int(i64),
     Uint(u64),
     Bool(bool),
+}
+
+#[derive(Clone)]
+pub(crate) struct Array<'a> {
+    shape: Vec<u64>,
+    dtype: u32,
+    data: Cow<'a, [u8]>,
+}
+
+impl Array<'_> {
+    pub(crate) fn shape(&self) -> &[u64] {
+        &self.shape
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.shape.iter().fold(1usize, |n, &dim| n * dim as usize)
+    }
+
+    pub(crate) fn number(&self, index: usize) -> Number {
+        let width = numeric_dtype(self.dtype).unwrap().width;
+        let bytes = &self.data[index * width..(index + 1) * width];
+        let mut raw = [0u8; 8];
+        raw[..width].copy_from_slice(bytes);
+        number(self.dtype, u64::from_le_bytes(raw))
+    }
+
+    pub(crate) fn npy(self) -> io::Result<Vec<u8>> {
+        let spec =
+            numeric_dtype(self.dtype).ok_or_else(|| invalid_data("unsupported numeric dtype"))?;
+        let mut header = format!(
+            "{{'descr': '{}', 'fortran_order': False, 'shape': (",
+            spec.npy
+        );
+        for (index, dim) in self.shape.iter().enumerate() {
+            if index != 0 {
+                header.push_str(", ");
+            }
+            write!(header, "{dim}").expect("formatting a string");
+        }
+        if self.shape.len() == 1 {
+            header.push(',');
+        }
+        header.push_str("), }");
+        let padding = (16 - ((10 + header.len() + 1) % 16)) % 16;
+        let header_len = u16::try_from(header.len() + padding + 1)
+            .map_err(|_| invalid_data("NumPy header too large"))?;
+        let mut out = Vec::with_capacity(10 + usize::from(header_len) + self.data.len());
+        out.extend_from_slice(b"\x93NUMPY\x01\x00");
+        out.extend_from_slice(&header_len.to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        out.resize(out.len() + padding, b' ');
+        out.push(b'\n');
+        out.extend_from_slice(&self.data);
+        Ok(out)
+    }
+}
+
+fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 struct Wire<'a> {
@@ -121,6 +190,7 @@ impl<'a> Wire<'a> {
 pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
     let mut wire = Wire::new(data);
     let mut histogram_budget = MAX_ITEMS;
+    let mut pr_budget = MAX_PR_EVENT_CELLS;
     let mut event = Event {
         step: 0,
         wall_time: 0.0,
@@ -136,11 +206,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
                 &mut event.items,
                 &mut event.has_values,
                 &mut histogram_budget,
+                &mut pr_budget,
             )?,
             26 | 34 | 50 | 58 | 66 | 74 => {
                 wire.bytes()?;
                 event.items.clear();
                 histogram_budget = MAX_ITEMS;
+                pr_budget = MAX_PR_EVENT_CELLS;
                 event.has_values = false;
             }
             _ => wire.skip(tag, 0)?,
@@ -154,12 +226,13 @@ fn summary<'a>(
     items: &mut Vec<Item<'a>>,
     has_values: &mut bool,
     histogram_budget: &mut usize,
+    pr_budget: &mut usize,
 ) -> Result<()> {
     let mut wire = Wire::new(data);
     while let Some(tag) = wire.next()? {
         if tag == 10 {
             *has_values = true;
-            value(wire.bytes()?, items, histogram_budget)?;
+            value(wire.bytes()?, items, histogram_budget, pr_budget)?;
         } else {
             wire.skip(tag, 0)?;
         }
@@ -188,6 +261,7 @@ fn value<'a>(
     data: &'a [u8],
     items: &mut Vec<Item<'a>>,
     histogram_budget: &mut usize,
+    pr_budget: &mut usize,
 ) -> Result<()> {
     let mut wire = Wire::new(data);
     let mut name = "";
@@ -271,6 +345,12 @@ fn value<'a>(
                 *histogram_budget -= buckets.len();
                 reserve_items(items, 1)?;
                 items.push(Item::Histogram { tag: name, buckets });
+            }
+        }
+        Value::Tensor if plugin == "pr_curves" || plugin == "pr_curve" => {
+            if let Some(array) = tensor.pr_array(tensor_fields, pr_budget)? {
+                reserve_items(items, 1)?;
+                items.push(Item::PrCurve { tag: name, array });
             }
         }
         _ => {}
@@ -445,15 +525,15 @@ impl Shape {
 #[derive(Clone, Copy, Default)]
 struct Repeated {
     first: u64,
-    count: u8,
+    count: usize,
 }
 
 impl Repeated {
-    fn add(&mut self, raw: u64, count: u8) {
+    fn add(&mut self, raw: u64, count: usize) {
         if self.count == 0 {
             self.first = raw;
         }
-        self.count = (self.count + count).min(2);
+        self.count = self.count.saturating_add(count).min(2);
     }
 
     fn read_packed(&mut self, data: &[u8], encoding: u32) -> Result<()> {
@@ -479,7 +559,7 @@ impl Repeated {
             } else {
                 wire.fixed64()?
             };
-            self.add(first, if data.len() == width { 1 } else { 2 });
+            self.add(first, data.len() / width);
         }
         Ok(())
     }
@@ -541,6 +621,150 @@ impl<'a> Tensor<'a> {
             }
         }
         Ok(())
+    }
+    fn pr_array(&self, fields: &'a [u8], budget: &mut usize) -> Result<Option<Array<'a>>> {
+        let Some(spec) = numeric_dtype(self.dtype) else {
+            return Ok(None);
+        };
+        let mut shape = Vec::new();
+        let content = self.content;
+        let mut unknown_rank = false;
+        let mut invalid_values = false;
+        let mut values = Vec::new();
+        let mut outer = Wire::new(fields);
+        while let Some(tag) = outer.next()? {
+            if tag != 66 {
+                outer.skip(tag, 0)?;
+                continue;
+            }
+            let mut tensor = Wire::new(outer.bytes()?);
+            while let Some(field) = tensor.next()? {
+                match field {
+                    18 => {
+                        let mut dims = Wire::new(tensor.bytes()?);
+                        while let Some(dim) = dims.next()? {
+                            match dim {
+                                18 => {
+                                    let mut size = Wire::new(dims.bytes()?);
+                                    let mut value = 0;
+                                    while let Some(part) = size.next()? {
+                                        if part == 8 {
+                                            value = size.varint()?;
+                                        } else {
+                                            size.skip(part, 0)?;
+                                        }
+                                    }
+                                    if value > i64::MAX as u64 {
+                                        return Ok(None);
+                                    }
+                                    if shape.len() >= MAX_NUMPY_RANK {
+                                        return Ok(None);
+                                    }
+                                    shape.push(value);
+                                }
+                                24 => unknown_rank = dims.varint()? != 0,
+                                _ => dims.skip(dim, 0)?,
+                            }
+                        }
+                    }
+                    _ if content.is_empty() => {
+                        let (field_number, encoding) = spec.repeated;
+                        if field >> 3 != field_number {
+                            tensor.skip(field, 0)?;
+                            continue;
+                        }
+                        let mut push = |raw: u64| {
+                            if values.len() / spec.source_width == *budget
+                                || !fits_repeated(self.dtype, raw)
+                            {
+                                invalid_values = true;
+                            } else {
+                                values.extend_from_slice(&raw.to_le_bytes()[..spec.source_width]);
+                            }
+                        };
+                        match field & 7 {
+                            2 => {
+                                let mut packed = Wire::new(tensor.bytes()?);
+                                while !packed.reader.is_eof() {
+                                    let raw = match encoding {
+                                        1 => packed.fixed64()?,
+                                        5 => packed.fixed32()? as u64,
+                                        _ => packed.varint()?,
+                                    };
+                                    push(raw);
+                                }
+                            }
+                            0 if encoding == 0 => push(tensor.varint()?),
+                            1 if encoding == 1 => push(tensor.fixed64()?),
+                            5 if encoding == 5 => push(tensor.fixed32()? as u64),
+                            _ => tensor.skip(field, 0)?,
+                        }
+                    }
+                    _ => tensor.skip(field, 0)?,
+                }
+            }
+        }
+        if unknown_rank || shape.len() > MAX_NUMPY_RANK {
+            return Ok(None);
+        }
+        let mut count = 1usize;
+        for &dim in &shape {
+            let Ok(dim) = usize::try_from(dim) else {
+                return Ok(None);
+            };
+            let Some(next) = count.checked_mul(dim) else {
+                return Ok(None);
+            };
+            count = next;
+        }
+        if count == 0 || count > MAX_PR_EVENT_CELLS || count > *budget {
+            return Ok(None);
+        }
+        let Some(source_bytes) = count.checked_mul(spec.source_width) else {
+            return Ok(None);
+        };
+        let Some(byte_count) = count.checked_mul(spec.width) else {
+            return Ok(None);
+        };
+        let source = if !content.is_empty() {
+            if content.len() != source_bytes {
+                return Ok(None);
+            }
+            Cow::Borrowed(content)
+        } else if invalid_values {
+            return Ok(None);
+        } else if values.len() == source_bytes {
+            Cow::Owned(values)
+        } else if values.len() == spec.source_width && source_bytes > spec.source_width {
+            if byte_count > MAX_REPEATED_TENSOR_BYTES {
+                return Ok(None);
+            }
+            let mut repeated = Vec::with_capacity(source_bytes);
+            for _ in 0..count {
+                repeated.extend_from_slice(&values);
+            }
+            Cow::Owned(repeated)
+        } else {
+            return Ok(None);
+        };
+        let data = if self.dtype == 14 {
+            let mut widened = Vec::with_capacity(byte_count);
+            for bits in source.chunks_exact(2) {
+                let value = u16::from_le_bytes([bits[0], bits[1]]);
+                widened.extend_from_slice(&(u32::from(value) << 16).to_le_bytes());
+            }
+            Cow::Owned(widened)
+        } else if self.dtype == 10 {
+            Cow::Owned(source.iter().map(|&byte| u8::from(byte != 0)).collect())
+        } else {
+            source
+        };
+        *budget -= count;
+        Ok(Some(Array {
+            shape,
+            dtype: self.dtype,
+            data,
+        }))
     }
 
     fn number(&self) -> Option<Number> {
@@ -799,6 +1023,68 @@ impl<'a> Tensor<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NumericDtype {
+    width: usize,
+    source_width: usize,
+    npy: &'static str,
+    repeated: (u32, u32),
+}
+
+fn numeric_dtype(dtype: u32) -> Option<NumericDtype> {
+    let (width, source_width, npy, repeated) = match dtype {
+        1 => (4, 4, "<f4", (5, 5)),
+        2 => (8, 8, "<f8", (6, 1)),
+        3 | 13 => (4, 4, "<i4", (7, 0)),
+        4 | 12 => (1, 1, "|u1", (7, 0)),
+        5 | 15 => (2, 2, "<i2", (7, 0)),
+        6 | 11 => (1, 1, "|i1", (7, 0)),
+        9 => (8, 8, "<i8", (10, 0)),
+        10 => (1, 1, "|b1", (11, 0)),
+        14 => (4, 2, "<f4", (13, 0)),
+        16 | 17 => (2, 2, "<u2", (7, 0)),
+        19 => (2, 2, "<f2", (13, 0)),
+        22 => (4, 4, "<u4", (16, 0)),
+        23 => (8, 8, "<u8", (17, 0)),
+        _ => return None,
+    };
+    Some(NumericDtype {
+        width,
+        source_width,
+        npy,
+        repeated,
+    })
+}
+
+fn fits_repeated(dtype: u32, raw: u64) -> bool {
+    match dtype {
+        4 | 12 => u8::try_from(raw as i32).is_ok(),
+        5 | 15 => i16::try_from(raw as i32).is_ok(),
+        6 | 11 => i8::try_from(raw as i32).is_ok(),
+        14 | 16 | 17 | 19 => u16::try_from(raw as i32).is_ok(),
+        _ => true,
+    }
+}
+
+fn number(dtype: u32, raw: u64) -> Number {
+    match dtype {
+        1 => Number::Float(f32::from_bits(raw as u32) as f64),
+        2 => Number::Float(f64::from_bits(raw)),
+        3 | 13 => Number::Int(raw as u32 as i32 as i64),
+        4 | 12 => Number::Uint(raw as u8 as u64),
+        5 | 15 => Number::Int(raw as u16 as i16 as i64),
+        6 | 11 => Number::Int(raw as u8 as i8 as i64),
+        9 => Number::Int(raw as i64),
+        10 => Number::Bool(raw != 0),
+        14 => Number::Float(f32::from_bits(raw as u32) as f64),
+        16 | 17 => Number::Uint(raw as u16 as u64),
+        19 => Number::Float(half(raw as u16)),
+        22 => Number::Uint(raw as u32 as u64),
+        23 => Number::Uint(raw),
+        _ => unreachable!(),
     }
 }
 
@@ -1192,5 +1478,207 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn pr_curve_value(name: &[u8], tensor: &[u8], plugin: &[u8]) -> Vec<u8> {
+        let mut value = bytes_field(1, name);
+        value.extend(bytes_field(8, tensor));
+        value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, plugin))));
+        value
+    }
+
+    fn tensor_shape(dims: &[i64]) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for &dim in dims {
+            let mut encoded = vec![8];
+            encoded.extend(varint(dim as u64));
+            shape.extend(bytes_field(2, &encoded));
+        }
+        shape
+    }
+
+    #[test]
+    fn pr_curve_decodes_float_content_and_emits_exact_npy() {
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &tensor_shape(&[2])));
+        let payload = [0.25f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat();
+        tensor.extend(bytes_field(4, &payload));
+        let bytes = scalar_event(&pr_curve_value(b"pr", &tensor, b"pr_curve"));
+        let event = decode(&bytes).unwrap();
+        let [Item::PrCurve { tag, array }] = event.items.as_slice() else {
+            panic!("expected PR curve array");
+        };
+        assert_eq!(*tag, "pr");
+        assert_eq!(array.shape(), &[2]);
+        assert_eq!(array.len(), 2);
+        assert_eq!(array.number(0), Number::Float(0.25));
+        assert_eq!(array.number(1), Number::Float(-2.5));
+        let npy = array.clone().npy().unwrap();
+        assert_eq!(&npy[..8], b"\x93NUMPY\x01\x00");
+        let header_size = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        assert!(
+            std::str::from_utf8(&npy[10..10 + header_size])
+                .unwrap()
+                .contains("'descr': '<f4'")
+        );
+        assert_eq!(&npy[10 + header_size..], &payload);
+    }
+
+    #[test]
+    fn pr_curve_decodes_bfloat16_and_unpacked_half_values() {
+        let mut tensor = vec![8, 14];
+        tensor.extend(bytes_field(2, &tensor_shape(&[2])));
+        for bits in [0x3f80, 0xbf80] {
+            tensor.push(13 << 3);
+            tensor.extend(varint(bits));
+        }
+        let bytes = scalar_event(&pr_curve_value(b"bf", &tensor, b"pr_curves"));
+        let event = decode(&bytes).unwrap();
+        let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+            panic!("expected bfloat16 PR curve");
+        };
+        assert_eq!(array.number(0), Number::Float(1.0));
+        assert_eq!(array.number(1), Number::Float(-1.0));
+        let npy = array.clone().npy().unwrap();
+        let header_size = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        assert!(
+            std::str::from_utf8(&npy[10..10 + header_size])
+                .unwrap()
+                .contains("'descr': '<f4'")
+        );
+        assert_eq!(
+            &npy[10 + header_size..],
+            &[1.0f32.to_le_bytes(), (-1.0f32).to_le_bytes()].concat()
+        );
+    }
+
+    #[test]
+    fn pr_curve_accepts_only_representable_uint16_from_int_val() {
+        for bits in [65_535, 65_536] {
+            let mut tensor = vec![8, 17];
+            tensor.extend(bytes_field(2, &tensor_shape(&[1])));
+            tensor.extend(bytes_field(7, &varint(bits)));
+            let bytes = scalar_event(&pr_curve_value(b"uint16", &tensor, b"pr_curves"));
+            let event = decode(&bytes).unwrap();
+            match (bits, event.items.as_slice()) {
+                (65_535, [Item::PrCurve { array, .. }]) => {
+                    assert_eq!(array.number(0), Number::Uint(65_535));
+                }
+                (65_536, []) => {}
+                _ => panic!("expected only the representable uint16 value"),
+            }
+        }
+    }
+
+    #[test]
+    fn pr_curve_preserves_large_integer_values_and_tensor_merge_precedence() {
+        let first = [8, 1];
+        let mut later = vec![8, 23];
+        later.extend(bytes_field(2, &tensor_shape(&[1])));
+        later.extend(bytes_field(4, &u64::MAX.to_le_bytes()));
+        let mut value = bytes_field(1, b"integer");
+        value.extend(bytes_field(8, &first));
+        value.extend(bytes_field(8, &later));
+        value.extend(bytes_field(
+            9,
+            &bytes_field(1, &bytes_field(1, b"pr_curves")),
+        ));
+        let bytes = scalar_event(&value);
+        let event = decode(&bytes).unwrap();
+        let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+            panic!("expected merged PR curve");
+        };
+        assert_eq!(array.number(0), Number::Uint(u64::MAX));
+        assert_eq!(array.shape(), &[1]);
+    }
+
+    #[test]
+    fn pr_curve_rejects_bad_sizes_zero_dims_and_large_broadcasts() {
+        let mut negative = vec![8, 1];
+        negative.extend(bytes_field(2, &tensor_shape(&[-1])));
+        negative.extend(bytes_field(4, &[0; 4]));
+        let mut mismatch = vec![8, 1];
+        mismatch.extend(bytes_field(2, &tensor_shape(&[2])));
+        mismatch.extend(bytes_field(4, &[0; 4]));
+        let mut zero = vec![8, 1];
+        zero.extend(bytes_field(2, &tensor_shape(&[0])));
+        let mut broadcast = vec![8, 1];
+        broadcast.extend(bytes_field(2, &tensor_shape(&[257])));
+        broadcast.extend(bytes_field(5, &1.0f32.to_le_bytes()));
+        for tensor in [negative, mismatch, zero, broadcast] {
+            let bytes = scalar_event(&pr_curve_value(b"bad", &tensor, b"pr_curves"));
+            let event = decode(&bytes).unwrap();
+            assert!(event.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn pr_curve_uses_final_metadata_plugin() {
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &tensor_shape(&[1])));
+        tensor.extend(bytes_field(4, &1.0f32.to_le_bytes()));
+        let mut value = bytes_field(1, b"plugin");
+        value.extend(bytes_field(8, &tensor));
+        value.extend(bytes_field(
+            9,
+            &bytes_field(1, &bytes_field(1, b"pr_curves")),
+        ));
+        value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, b"scalars"))));
+        assert!(matches!(
+            decode(&scalar_event(&value)).unwrap().items.as_slice(),
+            [Item::Scalar {
+                value: Number::Float(1.0),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn pr_curve_tensor_content_overrides_repeated_values() {
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &tensor_shape(&[1])));
+        tensor.extend(bytes_field(4, &2.5f32.to_le_bytes()));
+        tensor.extend(bytes_field(5, &1.0f32.to_le_bytes()));
+        let bytes = scalar_event(&pr_curve_value(b"content", &tensor, b"pr_curves"));
+        let event = decode(&bytes).unwrap();
+        let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+            panic!("expected content-backed PR curve");
+        };
+        assert_eq!(array.number(0), Number::Float(2.5));
+    }
+
+    #[test]
+    fn pr_curve_preserves_half_val_bits_and_dtype() {
+        let mut tensor = vec![8, 19];
+        tensor.extend(bytes_field(2, &tensor_shape(&[1])));
+        tensor.extend(bytes_field(13, &varint(0x3c00)));
+        let bytes = scalar_event(&pr_curve_value(b"half", &tensor, b"pr_curves"));
+        let event = decode(&bytes).unwrap();
+        let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+            panic!("expected float16 PR curve");
+        };
+        assert_eq!(array.number(0), Number::Float(1.0));
+        let npy = array.clone().npy().unwrap();
+        let header_size = u16::from_le_bytes([npy[8], npy[9]]) as usize;
+        assert!(
+            std::str::from_utf8(&npy[10..10 + header_size])
+                .unwrap()
+                .contains("'descr': '<f2'")
+        );
+        assert_eq!(&npy[10 + header_size..], &0x3c00u16.to_le_bytes());
+    }
+
+    #[test]
+    fn pr_curve_broadcasts_one_value_at_the_1024_byte_limit() {
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &tensor_shape(&[256])));
+        tensor.extend(bytes_field(5, &1.5f32.to_le_bytes()));
+        let bytes = scalar_event(&pr_curve_value(b"broadcast", &tensor, b"pr_curves"));
+        let event = decode(&bytes).unwrap();
+        let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+            panic!("expected broadcast PR curve");
+        };
+        assert_eq!(array.len(), 256);
+        assert_eq!(array.number(255), Number::Float(1.5));
     }
 }

@@ -10,6 +10,7 @@ use rayon::ThreadPool;
 
 use crate::event::{self, Item, Number};
 use crate::histogram::{self, Observation};
+use crate::pr_curve;
 use crate::record;
 use crate::source::{Root, Shard, Source};
 use crate::table::{self, Format};
@@ -65,11 +66,20 @@ impl Dir {
     }
 
     fn file(&mut self, name: String, content: Content) {
-        let name = if self.0.contains_key(&name) {
+        self.store_file(name, content, false);
+    }
+
+    fn store_file(&mut self, name: String, content: Content, replace: bool) {
+        let collision = |name: &str| match self.0.get(name) {
+            Some(Entry::Dir(_)) => true,
+            Some(Entry::File(_)) => !replace,
+            None => false,
+        };
+        let name = if collision(&name) {
             let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
             (2..)
                 .map(|n| format!("{stem}~{n}.{ext}"))
-                .find(|candidate| !self.0.contains_key(candidate))
+                .find(|candidate| !collision(candidate))
                 .expect("an unused file name")
         } else {
             name
@@ -156,6 +166,7 @@ struct Row {
 pub(crate) struct Options {
     pub raw: bool,
     pub histograms: Vec<Format>,
+    pub pr_curve_npy: bool,
 }
 
 type Scalars = BTreeMap<String, Vec<Row>>;
@@ -177,7 +188,7 @@ pub(crate) fn index(
 ) -> io::Result<Dir> {
     let mut index = Index::default();
     for shard in shards {
-        index_shard(root, shard, pool, options.raw, &mut index).map_err(|err| {
+        index_shard(root, shard, pool, options, &mut index).map_err(|err| {
             io::Error::new(err.kind(), format!("{}: {err}", shard.path.display()))
         })?;
     }
@@ -198,7 +209,7 @@ fn index_shard(
     root: &Root,
     shard: &Shard,
     pool: &ThreadPool,
-    raw: bool,
+    options: &Options,
     index: &mut Index,
 ) -> io::Result<()> {
     let source = Arc::new(root.source(shard)?);
@@ -213,7 +224,7 @@ fn index_shard(
                 Ok((frame, event))
             },
             |(frame, event)| {
-                if raw {
+                if options.raw {
                     index.dir.dir("raw".into()).dir(name.clone()).file(
                         format!("{:020}.tfrecord", frame.offset),
                         Content::Span {
@@ -282,6 +293,23 @@ fn index_shard(
                                 index.histograms.entry(tag.to_owned()).or_default()
                             };
                             steps.entry(step).or_default().push(observation);
+                        }
+                        Item::PrCurve { tag, array } if supported_tag(tag) => {
+                            let dir = index.dir.dir("pr_curves".into()).tag(tag);
+                            for (format, bytes) in pr_curve::render(&array)? {
+                                dir.store_file(
+                                    format!("{step:06}.{}", format.ext()),
+                                    Content::Bytes(bytes),
+                                    true,
+                                );
+                            }
+                            if options.pr_curve_npy {
+                                dir.store_file(
+                                    format!("{step:06}.npy"),
+                                    Content::Bytes(array.npy()?),
+                                    true,
+                                );
+                            }
                         }
                         _ => {}
                     }
@@ -433,7 +461,9 @@ fn cells(buf: &mut String, value: Option<Number>) -> (&str, &str) {
 
 pub(crate) fn run_name(path: &Path) -> impl Iterator<Item = String> + '_ {
     path.iter().map(|name| match name.to_str() {
-        Some("images" | "videos" | "scalars" | "histograms" | "distributions" | "raw") => {
+        Some(
+            "images" | "videos" | "scalars" | "histograms" | "distributions" | "pr_curves" | "raw",
+        ) => {
             format!("~{}", name.to_string_lossy())
         }
         _ => part(name),

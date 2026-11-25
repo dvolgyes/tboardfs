@@ -4,6 +4,8 @@ use clap::ValueEnum;
 use npyz::WriterBuilder;
 use zip::write::SimpleFileOptions;
 
+use crate::event::Number;
+
 pub(crate) enum Column {
     Int(&'static str, Vec<i64>),
     Float(&'static str, Vec<f64>),
@@ -41,6 +43,13 @@ impl Column {
             Self::Float(_, values) => values.len(),
         }
     }
+
+    fn number(&self, row: usize) -> Number {
+        match self {
+            Self::Int(_, values) => Number::Int(values[row]),
+            Self::Float(_, values) => Number::Float(values[row]),
+        }
+    }
 }
 
 pub(crate) fn render(columns: &[Column], format: Format) -> io::Result<Vec<u8>> {
@@ -51,14 +60,38 @@ pub(crate) fn render(columns: &[Column], format: Format) -> io::Result<Vec<u8>> 
             "table columns have unequal lengths",
         ));
     }
+    if format == Format::Npz {
+        return render_npz(columns);
+    }
+    render_rows(
+        columns.iter().map(Column::name),
+        rows,
+        format,
+        |row, col| columns[col].number(row),
+    )
+}
+
+pub(crate) fn render_rows<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+    rows: usize,
+    format: Format,
+    value: impl Fn(usize, usize) -> Number,
+) -> io::Result<Vec<u8>> {
     match format {
-        Format::Json => render_json(columns, rows),
-        Format::Tsv | Format::Csv => render_text(columns, rows, format),
-        Format::Npz => render_npz(columns),
+        Format::Json => render_json(names, rows, value),
+        Format::Tsv | Format::Csv => render_text(names, rows, format, value),
+        Format::Npz => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NPZ requires typed NumPy columns",
+        )),
     }
 }
 
-fn render_json(columns: &[Column], rows: usize) -> io::Result<Vec<u8>> {
+fn render_json<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+    rows: usize,
+    value: impl Fn(usize, usize) -> Number,
+) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     if rows == 0 {
         output.extend_from_slice(b"[]\n");
@@ -67,19 +100,16 @@ fn render_json(columns: &[Column], rows: usize) -> io::Result<Vec<u8>> {
     output.extend_from_slice(b"[\n");
     for row in 0..rows {
         output.extend_from_slice(b"  {");
-        for (index, column) in columns.iter().enumerate() {
+        for (index, name) in names.clone().enumerate() {
             if index > 0 {
                 output.extend_from_slice(b",\n");
             } else {
                 output.push(b'\n');
             }
             output.extend_from_slice(b"    ");
-            write_json_string(&mut output, column.name())?;
+            write_json_string(&mut output, name)?;
             output.extend_from_slice(b": ");
-            match column {
-                Column::Int(_, values) => write!(output, "{}", values[row])?,
-                Column::Float(_, values) => write_float(&mut output, values[row], true)?,
-            }
+            write_number(&mut output, value(row, index), true)?;
         }
         output.extend_from_slice(b"\n  }");
         if row + 1 < rows {
@@ -113,6 +143,20 @@ fn write_json_string(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn write_number(output: &mut Vec<u8>, value: Number, json: bool) -> io::Result<()> {
+    match value {
+        Number::Int(value) => write!(output, "{value}"),
+        Number::Uint(value) => write!(output, "{value}"),
+        Number::Float(value) => write_float(output, value, json),
+        Number::Bool(value) => output.write_all(match (value, json) {
+            (true, true) => b"true",
+            (false, true) => b"false",
+            (true, false) => b"True",
+            (false, false) => b"False",
+        }),
+    }
+}
+
 fn write_float(output: &mut Vec<u8>, value: f64, json: bool) -> io::Result<()> {
     if value.is_finite() {
         return write!(output, "{value:?}");
@@ -128,25 +172,27 @@ fn write_float(output: &mut Vec<u8>, value: f64, json: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn render_text(columns: &[Column], rows: usize, format: Format) -> io::Result<Vec<u8>> {
+fn render_text<'a>(
+    names: impl Iterator<Item = &'a str> + Clone,
+    rows: usize,
+    format: Format,
+    value: impl Fn(usize, usize) -> Number,
+) -> io::Result<Vec<u8>> {
     let separator = if format == Format::Tsv { b'\t' } else { b',' };
     let mut output = Vec::new();
-    for (index, column) in columns.iter().enumerate() {
+    for (index, name) in names.clone().enumerate() {
         if index > 0 {
             output.push(separator);
         }
-        output.extend_from_slice(column.name().as_bytes());
+        output.extend_from_slice(name.as_bytes());
     }
     output.push(b'\n');
     for row in 0..rows {
-        for (index, column) in columns.iter().enumerate() {
+        for (index, _) in names.clone().enumerate() {
             if index > 0 {
                 output.push(separator);
             }
-            match column {
-                Column::Int(_, values) => write!(output, "{}", values[row])?,
-                Column::Float(_, values) => write_float(&mut output, values[row], false)?,
-            }
+            write_number(&mut output, value(row, index), false)?;
         }
         output.push(b'\n');
     }
