@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fmt::Write;
 use std::io;
 use std::path::Path;
@@ -19,7 +19,7 @@ use crate::open3d;
 use crate::pr_curve;
 use crate::record;
 use crate::scalar::{self, Dtype, Dtypes, Row};
-use crate::source::{Root, Shard, Source, Stamp};
+use crate::source::{Root, Shard, Source};
 use crate::table::{self, Format};
 use crate::tensor;
 use crate::visual;
@@ -584,10 +584,14 @@ struct LiveShard {
 pub(crate) struct LiveIndex {
     shards: Vec<LiveShard>,
     index: Index,
-    asset_keys: Vec<(&'static str, Vec<OsString>, Stamp)>,
+    assets: sidecars::Assets,
     built: bool,
 }
 impl LiveIndex {
+    pub(crate) fn has_sidecars(&self) -> bool {
+        !self.assets.is_empty()
+    }
+
     pub(crate) fn refresh(
         &mut self,
         root: &Root,
@@ -595,6 +599,7 @@ impl LiveIndex {
         shards: &[Shard],
         pool: &ThreadPool,
         options: &Options,
+        discover: bool,
     ) -> io::Result<Option<Dir>> {
         if shards.windows(2).any(|pair| pair[0].path >= pair[1].path) {
             return Err(io::Error::new(
@@ -602,14 +607,16 @@ impl LiveIndex {
                 "event shards are not sorted",
             ));
         }
-        let assets = sidecars::collect(root, path)?;
-        let asset_keys: Vec<_> = assets
-            .iter()
-            .map(|asset| (asset.tab, asset.parts.clone(), asset.source.stamp().clone()))
-            .collect();
+        let next_assets = if discover || !self.built {
+            Some(sidecars::collect(root, path)?)
+        } else {
+            sidecars::restat(root, path, &self.assets)?
+        };
         if self.built
             && self.shards.iter().map(|saved| &saved.shard).eq(shards)
-            && self.asset_keys == asset_keys
+            && next_assets
+                .as_ref()
+                .is_none_or(|assets| assets == &self.assets)
         {
             return Ok(None);
         }
@@ -692,16 +699,19 @@ impl LiveIndex {
             }
         }
         state.truncate(shards.len());
+        let assets = next_assets.as_ref().unwrap_or(&self.assets);
         let dir = render(options, &index, assets)?;
         self.shards = state;
         self.index = index;
-        self.asset_keys = asset_keys;
+        if let Some(assets) = next_assets {
+            self.assets = assets;
+        }
         self.built = true;
         Ok(Some(dir))
     }
 }
 
-fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io::Result<Dir> {
+fn render(options: &Options, index: &Index, assets: &sidecars::Assets) -> io::Result<Dir> {
     let Index {
         mut dir,
         mut scalars,
@@ -780,7 +790,7 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
         }
     }
     let geometry: BTreeMap<_, _> = assets
-        .iter()
+        .values()
         .filter(|asset| asset.tab == "open3d")
         .filter_map(|asset| Some((asset.parts.last()?.as_os_str(), asset.source.len)))
         .collect();
@@ -820,7 +830,7 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
             dir.step_file(name, Content::Span(span), true, step, time);
         }
     }
-    for asset in assets {
+    for asset in assets.values() {
         let mut parent = if asset.tab == "open3d" {
             dir.dir("plugins".into())
                 .dir("Open3D".into())
@@ -846,7 +856,7 @@ fn render(options: &Options, index: &Index, assets: Vec<sidecars::Asset>) -> io:
         parent.timed_file(
             name,
             Content::Span(Span {
-                source: Arc::new(asset.source),
+                source: asset.source.clone(),
                 offset: 0,
                 len,
             }),

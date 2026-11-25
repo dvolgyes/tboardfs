@@ -142,9 +142,9 @@ The static executable still needs kernel FUSE support and `fusermount3`.
   under a group without event files belong to the enclosing run.
 - The mount follows source symlinks across filesystems, but does not follow links back into its own mount. Projector
   text references and Open3D assets cannot follow symlinks below the run directory.
-- Access checks known logfiles in the active run every 120 seconds and scans it and its direct parent for new sources
-  every 150 seconds. Use `--source-check-seconds` and `--refresh-age-seconds` to change these intervals, or
-  `--refresh-age-seconds inf` to disable rescans.
+- Access checks known event files and sidecars in the active run every 120 seconds. It scans the active run and its
+  direct parent for new sources every 150 seconds. Use `--source-check-seconds` and `--refresh-age-seconds` to change
+  these intervals, or `--refresh-age-seconds inf` to disable rescans.
 - The mount resumes an append after validating the last complete frame. An incomplete tail does not hide the validated
   prefix. A corrupt frame stops that shard at the last valid frame and produces a diagnostic.
 - Use source and mount paths whose parent directories cannot be changed by untrusted users.

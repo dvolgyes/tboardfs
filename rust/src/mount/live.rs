@@ -49,6 +49,7 @@ impl Pending {
                 &self.shards,
                 &indexer.pool,
                 &indexer.options,
+                true,
             ) {
                 Ok(dir) => dir.map(|dir| (index, dir)),
                 Err(err) => {
@@ -222,10 +223,10 @@ impl State {
         Ok(true)
     }
 
-    fn restat(&mut self, ino: INodeNo, indexer: &Indexer, now: Instant) -> io::Result<()> {
+    fn restat(&mut self, ino: INodeNo, indexer: &Indexer, now: Instant) -> io::Result<bool> {
         let local = self.tree.local(ino);
         if now.duration_since(local.checked) < indexer.refresh.check {
-            return Ok(());
+            return Ok(false);
         }
         let shards: Vec<_> = local
             .shards
@@ -238,18 +239,28 @@ impl State {
             local.shards = shards;
             local.dirty = true;
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn refresh(&mut self, ino: INodeNo, indexer: &Indexer, scanned: bool) -> io::Result<()> {
+    fn refresh(
+        &mut self,
+        ino: INodeNo,
+        indexer: &Indexer,
+        scanned: bool,
+        checked: bool,
+    ) -> io::Result<()> {
         let local = self.tree.local(ino);
-        if !local.dirty && (!scanned || local.shards.is_empty()) {
+        let check_sidecars = checked && local.index.as_deref().is_some_and(LiveIndex::has_sidecars);
+        if !local.dirty && (local.shards.is_empty() || !(scanned || check_sidecars)) {
             return Ok(());
         }
         let dir = if local.shards.is_empty() {
             local.index = None;
             Some(Dir::default())
-        } else if let Some((index, dir)) = indexer.take(&local.path, &local.shards) {
+        } else if let Some((index, dir)) = (!scanned)
+            .then(|| indexer.take(&local.path, &local.shards))
+            .flatten()
+        {
             local.index = Some(Box::new(index));
             Some(dir)
         } else {
@@ -259,6 +270,7 @@ impl State {
                 &local.shards,
                 &indexer.pool,
                 &indexer.options,
+                scanned,
             )?
         };
         local.dirty = false;
@@ -286,8 +298,8 @@ impl State {
             }
         }
         let scanned = self.scan(owner, indexer, now)?;
-        self.restat(owner, indexer, now)?;
-        self.refresh(owner, indexer, scanned)?;
+        let checked = !scanned && self.restat(owner, indexer, now)?;
+        self.refresh(owner, indexer, scanned, checked)?;
         self.prune(owner);
         Ok(())
     }

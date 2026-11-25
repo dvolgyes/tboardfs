@@ -3,21 +3,35 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::source::{Listing, Root, Source};
 
 const CONFIG: &str = "projector_config.pbtxt";
 const MAX_CONFIG_BYTES: u64 = 1 << 20;
 
+#[derive(Clone)]
 pub(super) struct Asset {
     pub tab: &'static str,
     pub parts: Vec<OsString>,
-    pub source: Source,
+    pub source: Arc<Source>,
+    confined: bool,
 }
 
-pub(super) fn collect(root: &Root, run: &Path) -> io::Result<Vec<Asset>> {
+impl PartialEq for Asset {
+    fn eq(&self, other: &Self) -> bool {
+        self.tab == other.tab
+            && self.parts == other.parts
+            && self.confined == other.confined
+            && self.source.stamp() == other.source.stamp()
+    }
+}
+
+pub(super) type Assets = BTreeMap<PathBuf, Asset>;
+
+pub(super) fn collect(root: &Root, run: &Path) -> io::Result<Assets> {
     let Some(listing) = optional(root.list(run))? else {
-        return Ok(Vec::new());
+        return Ok(Assets::new());
     };
     let root_identity = listing.identity;
     let mut candidates = Vec::new();
@@ -55,7 +69,6 @@ pub(super) fn collect(root: &Root, run: &Path) -> io::Result<Vec<Asset>> {
                 if dedicated {
                     continue;
                 }
-                // An event anywhere in an arbitrary branch rejects the whole group.
                 candidates.truncate(start);
                 pending.clear();
                 break;
@@ -74,14 +87,48 @@ pub(super) fn collect(root: &Root, run: &Path) -> io::Result<Vec<Asset>> {
     let mut cache = HashMap::new();
     while let Some((base, rel)) = references.pop() {
         if let Some(path) = resolve(root, run, &base, &rel, &mut cache)? {
-            let Some(source) = root.open_file_beneath(run, path.strip_prefix(run).unwrap())? else {
+            let Some(source) = open(root, run, &path, true)? else {
                 continue;
             };
             let kind = tab(run, &path).unwrap_or("projector");
-            add_source(run, path, kind, source, &mut assets, &mut references)?;
+            add_source(run, path, kind, source, true, &mut assets, &mut references);
         }
     }
-    Ok(assets.into_values().collect())
+    Ok(assets)
+}
+
+pub(super) fn restat(root: &Root, run: &Path, assets: &Assets) -> io::Result<Option<Assets>> {
+    let mut changes = Vec::new();
+    for (path, asset) in assets {
+        let source = open(root, run, path, asset.confined)?;
+        if source
+            .as_ref()
+            .is_none_or(|source| source.stamp() != asset.source.stamp())
+        {
+            changes.push((path, source));
+        }
+    }
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let mut next = assets.clone();
+    for (path, source) in changes {
+        if let Some(source) = source {
+            next.get_mut(path).expect("known sidecar").source = Arc::new(source);
+        } else {
+            next.remove(path);
+        }
+    }
+    Ok(Some(next))
+}
+
+fn open(root: &Root, run: &Path, path: &Path, confined: bool) -> io::Result<Option<Source>> {
+    let source = if confined {
+        root.open_file_beneath(run, path.strip_prefix(run).expect("sidecar within run"))
+    } else {
+        root.open_file(path)
+    };
+    Ok(optional(source)?.flatten())
 }
 
 fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
@@ -141,21 +188,17 @@ fn add(
     run: &Path,
     path: PathBuf,
     tab: &'static str,
-    assets: &mut BTreeMap<PathBuf, Asset>,
+    assets: &mut Assets,
     references: &mut Vec<(PathBuf, PathBuf)>,
 ) -> io::Result<()> {
     if assets.contains_key(&path) {
         return Ok(());
     }
-    let source = if tab == "open3d" {
-        root.open_file_beneath(run, path.strip_prefix(run).unwrap())
-    } else {
-        root.open_file(&path)
-    };
-    let Some(Some(source)) = optional(source)? else {
-        return Ok(());
-    };
-    add_source(run, path, tab, source, assets, references)
+    let confined = tab == "open3d";
+    if let Some(source) = open(root, run, &path, confined)? {
+        add_source(run, path, tab, source, confined, assets, references);
+    }
+    Ok(())
 }
 
 fn add_source(
@@ -163,11 +206,12 @@ fn add_source(
     path: PathBuf,
     tab: &'static str,
     source: Source,
-    assets: &mut BTreeMap<PathBuf, Asset>,
+    confined: bool,
+    assets: &mut Assets,
     references: &mut Vec<(PathBuf, PathBuf)>,
-) -> io::Result<()> {
+) {
     if assets.contains_key(&path) {
-        return Ok(());
+        return;
     }
     if path.file_name() == Some(OsStr::new(CONFIG)) {
         let mut text = vec![0; source.len.min(MAX_CONFIG_BYTES) as usize];
@@ -187,8 +231,15 @@ fn add_source(
         parts.drain(..=index);
     }
     let parts = parts.into_iter().map(OsStr::to_owned).collect();
-    assets.insert(path, Asset { tab, parts, source });
-    Ok(())
+    assets.insert(
+        path,
+        Asset {
+            tab,
+            parts,
+            source: Arc::new(source),
+            confined,
+        },
+    );
 }
 
 fn resolve(
