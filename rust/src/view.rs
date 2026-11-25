@@ -9,7 +9,7 @@ use std::sync::Arc;
 use rayon::ThreadPool;
 
 use crate::event::{self, Item, Number};
-use crate::record::{self, Frame};
+use crate::record;
 use crate::source::{Root, Shard, Source};
 
 pub(crate) enum Content {
@@ -122,61 +122,8 @@ fn fit(mut name: String) -> String {
     name
 }
 
-struct Image {
-    tag: String,
-    kind: &'static str,
-    ext: &'static str,
-    offset: u64,
-    len: u64,
-    sample: Option<(usize, usize)>,
-}
-
-enum Value {
-    Scalar(String, Number),
-    Image(Image),
-}
-
-struct Decoded {
-    offset: u64,
-    len: u64,
-    typed: Option<(i64, f64, bool, Vec<Value>)>,
-}
-
 fn supported_tag(tag: &str) -> bool {
     tag.len() <= 16 * 1024 && tag.bytes().filter(|&byte| byte == b'/').take(128).count() < 128
-}
-
-fn decode(frame: Frame) -> Decoded {
-    let typed = event::decode(&frame.data).ok().map(|event| {
-        let mut values = Vec::with_capacity(event.items.len());
-        for item in event.items {
-            values.push(match item {
-                Item::Scalar { tag, value } if supported_tag(tag) => {
-                    Value::Scalar(tag.to_owned(), value)
-                }
-                Item::Image { tag, data, sample } if supported_tag(tag) => {
-                    let ext = image_ext(data);
-                    Value::Image(Image {
-                        tag: tag.to_owned(),
-                        kind: if ext == "gif" { "videos" } else { "images" },
-                        ext,
-                        offset: frame.offset
-                            + 12
-                            + (data.as_ptr() as usize - frame.data.as_ptr() as usize) as u64,
-                        len: data.len() as u64,
-                        sample,
-                    })
-                }
-                _ => continue,
-            });
-        }
-        (event.step, event.wall_time, event.has_values, values)
-    });
-    Decoded {
-        offset: frame.offset,
-        len: frame.data.len() as u64 + 16,
-        typed,
-    }
 }
 
 fn image_ext(data: &[u8]) -> &'static str {
@@ -235,58 +182,76 @@ fn index_shard(
     let mut first = None;
     let mut malformed = 0;
     let name = part(shard.path.file_name().expect("event file name"));
-    record::scan(
-        &source.file,
-        source.len,
-        pool,
-        |frame| Ok(decode(frame)),
-        |record| {
-            if raw {
-                dir.dir("raw".into()).dir(name.clone()).file(
-                    format!("{:020}.tfrecord", record.offset),
-                    Content::Span {
-                        source: source.clone(),
-                        offset: record.offset,
-                        len: record.len,
-                    },
-                );
-            }
-            let Some((step, time, has_values, values)) = record.typed else {
-                malformed += 1;
-                return Ok(());
-            };
-            if first.is_none() && has_values {
-                first = Some(time);
-            }
-            for value in values {
-                match value {
-                    Value::Scalar(tag, value) => scalars.entry(tag).or_default().push(Row {
-                        step,
-                        time,
-                        relative: time - first.unwrap_or(f64::NAN),
-                        value,
-                    }),
-                    Value::Image(image) => {
-                        let mut name = format!("{step:06}");
-                        if let Some((sample, count)) = image.sample {
-                            let width = (count - 1).checked_ilog10().unwrap_or(0) as usize + 1;
-                            write!(name, "_{sample:0width$}").expect("formatting a string");
+    record::scan(&source.file, source.len, |batch| {
+        batch.decode(
+            pool,
+            |frame| {
+                let event = event::decode(frame.data).ok();
+                Ok((frame, event))
+            },
+            |(frame, event)| {
+                if raw {
+                    dir.dir("raw".into()).dir(name.clone()).file(
+                        format!("{:020}.tfrecord", frame.offset),
+                        Content::Span {
+                            source: source.clone(),
+                            offset: frame.offset,
+                            len: frame.data.len() as u64 + 16,
+                        },
+                    );
+                }
+                let Some(event) = event else {
+                    malformed += 1;
+                    return Ok(());
+                };
+                let step = event.step;
+                let time = event.wall_time;
+                if first.is_none() && event.has_values {
+                    first = Some(time);
+                }
+                for item in event.items {
+                    match item {
+                        Item::Scalar { tag, value } if supported_tag(tag) => {
+                            let row = Row {
+                                step,
+                                time,
+                                relative: time - first.unwrap_or(f64::NAN),
+                                value,
+                            };
+                            if let Some(rows) = scalars.get_mut(tag) {
+                                rows.push(row);
+                            } else {
+                                scalars.insert(tag.to_owned(), vec![row]);
+                            }
                         }
-                        write!(name, ".{}", image.ext).expect("formatting a string");
-                        dir.dir(image.kind.into()).tag(&image.tag).file(
-                            name,
-                            Content::Span {
-                                source: source.clone(),
-                                offset: image.offset,
-                                len: image.len,
-                            },
-                        );
+                        Item::Image { tag, data, sample } if supported_tag(tag) => {
+                            let ext = image_ext(data);
+                            let kind = if ext == "gif" { "videos" } else { "images" };
+                            let mut name = format!("{step:06}");
+                            if let Some((sample, count)) = sample {
+                                let width = (count - 1).checked_ilog10().unwrap_or(0) as usize + 1;
+                                write!(name, "_{sample:0width$}").expect("formatting a string");
+                            }
+                            write!(name, ".{ext}").expect("formatting a string");
+                            let offset = frame.offset
+                                + 12
+                                + (data.as_ptr() as usize - frame.data.as_ptr() as usize) as u64;
+                            dir.dir(kind.into()).tag(tag).file(
+                                name,
+                                Content::Span {
+                                    source: source.clone(),
+                                    offset,
+                                    len: data.len() as u64,
+                                },
+                            );
+                        }
+                        _ => {}
                     }
                 }
-            }
-            Ok(())
-        },
-    )?;
+                Ok(())
+            },
+        )
+    })?;
     source.check()?;
     if malformed > 0 {
         eprintln!(

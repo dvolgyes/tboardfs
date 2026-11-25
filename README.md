@@ -100,7 +100,8 @@ Run `fusermount3 -u mnt-rust` from another terminal to stop the foreground mount
   (`--index-workers N`).
 - The mount reads a snapshot of regular event files from the source filesystem and does not follow source symlinks or
   cross nested mount points.
-- Remount to see source changes.
+- To update the source event files, unmount the filesystem, change the files, and mount it again.
+- Use source and mount paths whose parent directories cannot be changed by untrusted users.
 - The prototype does not provide a disk index, live refresh, epoch directories, or `tboardfs-file`.
 - The prototype requires Linux 5.6 or later and rejects corrupt, incomplete, or oversized TFRecords within the affected
   run.
