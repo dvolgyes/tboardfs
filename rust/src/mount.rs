@@ -19,7 +19,7 @@ const TTL: Duration = Duration::from_secs(60);
 struct Indexer {
     root: Root,
     pool: ThreadPool,
-    raw: bool,
+    options: view::Options,
 }
 
 struct Run {
@@ -33,7 +33,7 @@ impl Run {
         self.index
             .get_or_init(|| {
                 let indexer = &self.indexer;
-                match view::index(&indexer.root, &self.shards, &indexer.pool, indexer.raw) {
+                match view::index(&indexer.root, &self.shards, &indexer.pool, &indexer.options) {
                     Ok(dir) => Some(Mutex::new(dir)),
                     Err(err) => {
                         eprintln!("tboardfs-rust: {err}");
@@ -340,7 +340,7 @@ impl Filesystem for Mount {
             return reply.data(&[]);
         }
         match content {
-            Content::Text(text) => reply.data(&text.as_bytes()[offset as usize..][..size]),
+            Content::Bytes(data) => reply.data(&data[offset as usize..][..size]),
             Content::Span {
                 source,
                 offset: start,
@@ -363,7 +363,12 @@ impl Filesystem for Mount {
     }
 }
 
-pub(crate) fn mount(root: Root, mountpoint: &Path, workers: usize, raw: bool) -> io::Result<()> {
+pub(crate) fn mount(
+    root: Root,
+    mountpoint: &Path,
+    workers: usize,
+    options: view::Options,
+) -> io::Result<()> {
     let runs = root.discover()?;
     let indexer = Arc::new(Indexer {
         root,
@@ -371,7 +376,7 @@ pub(crate) fn mount(root: Root, mountpoint: &Path, workers: usize, raw: bool) ->
             .num_threads(workers)
             .build()
             .map_err(io::Error::other)?,
-        raw,
+        options,
     });
     let mut tree = Tree::new();
     let mut newest: Option<(SystemTime, Arc<Run>)> = None;

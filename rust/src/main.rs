@@ -1,14 +1,43 @@
 mod event;
+mod histogram;
 mod mount;
 mod record;
 mod source;
+mod table;
 mod view;
 
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+use crate::table::Format;
+
+#[derive(Clone)]
+struct Formats(Vec<Format>);
+
+impl FromStr for Formats {
+    type Err = String;
+
+    fn from_str(list: &str) -> Result<Self, Self::Err> {
+        let mut formats = Vec::new();
+        for name in list
+            .split(',')
+            .map(|name| name.trim().trim_start_matches('.'))
+        {
+            if name.is_empty() {
+                continue;
+            }
+            let format = Format::from_str(name, true)?;
+            if !formats.contains(&format) {
+                formats.push(format);
+            }
+        }
+        Ok(Self(formats))
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -22,6 +51,14 @@ struct Args {
     index_workers: u8,
     #[arg(short, long, help = "Include exact TFRecord frames under raw/")]
     raw: bool,
+    #[arg(
+        short = 'H',
+        long,
+        default_value = "json,tsv,npz",
+        value_name = "LIST",
+        help = "Replace formats for histograms and distributions: json,tsv,csv,npz"
+    )]
+    histogram_format: Formats,
 }
 
 fn run(args: Args) -> io::Result<()> {
@@ -40,7 +77,15 @@ fn run(args: Args) -> io::Result<()> {
         ));
     }
     let root = source::Root::new(&source)?;
-    mount::mount(root, &mountpoint, args.index_workers.into(), args.raw)
+    let mut histograms = args.histogram_format.0;
+    if histograms.is_empty() {
+        histograms.extend([Format::Json, Format::Tsv, Format::Npz]);
+    }
+    let options = view::Options {
+        raw: args.raw,
+        histograms,
+    };
+    mount::mount(root, &mountpoint, args.index_workers.into(), options)
 }
 
 fn main() -> ExitCode {

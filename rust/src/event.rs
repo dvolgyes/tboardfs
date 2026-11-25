@@ -3,6 +3,7 @@ use quick_protobuf::{BytesReader, Error, Result};
 const MAX_ITEMS: usize = 65_536;
 const MAX_GROUP_DEPTH: u8 = 16;
 const DT_STRING: u32 = 7;
+const MAX_REPEATED_TENSOR_BYTES: usize = 1024;
 
 pub(crate) struct Event<'a> {
     pub step: i64,
@@ -20,6 +21,10 @@ pub(crate) enum Item<'a> {
         tag: &'a str,
         data: &'a [u8],
         sample: Option<(usize, usize)>,
+    },
+    Histogram {
+        tag: &'a str,
+        buckets: Vec<[f64; 3]>,
     },
 }
 
@@ -115,6 +120,7 @@ impl<'a> Wire<'a> {
 
 pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
     let mut wire = Wire::new(data);
+    let mut histogram_budget = MAX_ITEMS;
     let mut event = Event {
         step: 0,
         wall_time: 0.0,
@@ -125,10 +131,16 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
         match tag {
             9 => event.wall_time = f64::from_bits(wire.fixed64()?),
             16 => event.step = wire.varint()? as i64,
-            42 => summary(wire.bytes()?, &mut event.items, &mut event.has_values)?,
+            42 => summary(
+                wire.bytes()?,
+                &mut event.items,
+                &mut event.has_values,
+                &mut histogram_budget,
+            )?,
             26 | 34 | 50 | 58 | 66 | 74 => {
                 wire.bytes()?;
                 event.items.clear();
+                histogram_budget = MAX_ITEMS;
                 event.has_values = false;
             }
             _ => wire.skip(tag, 0)?,
@@ -137,12 +149,17 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
     Ok(event)
 }
 
-fn summary<'a>(data: &'a [u8], items: &mut Vec<Item<'a>>, has_values: &mut bool) -> Result<()> {
+fn summary<'a>(
+    data: &'a [u8],
+    items: &mut Vec<Item<'a>>,
+    has_values: &mut bool,
+    histogram_budget: &mut usize,
+) -> Result<()> {
     let mut wire = Wire::new(data);
     while let Some(tag) = wire.next()? {
         if tag == 10 {
             *has_values = true;
-            value(wire.bytes()?, items)?;
+            value(wire.bytes()?, items, histogram_budget)?;
         } else {
             wire.skip(tag, 0)?;
         }
@@ -164,15 +181,21 @@ enum Value<'a> {
     Scalar(Number),
     Image(Option<&'a [u8]>),
     Tensor,
+    Histogram,
 }
 
-fn value<'a>(data: &'a [u8], items: &mut Vec<Item<'a>>) -> Result<()> {
+fn value<'a>(
+    data: &'a [u8],
+    items: &mut Vec<Item<'a>>,
+    histogram_budget: &mut usize,
+) -> Result<()> {
     let mut wire = Wire::new(data);
     let mut name = "";
     let mut plugin = "";
     let mut active = Value::Other;
     let mut tensor = Tensor::default();
     let mut tensor_fields = &[][..];
+    let mut histogram = LegacyHistogram::default();
     while !wire.reader.is_eof() {
         let field = wire.rest();
         match wire.next()?.ok_or(Error::UnexpectedEndOfBuffer)? {
@@ -188,7 +211,14 @@ fn value<'a>(data: &'a [u8], items: &mut Vec<Item<'a>>) -> Result<()> {
                     active = Value::Image(image);
                 }
             }
-            26 | 42 | 50 => {
+            42 => {
+                if !matches!(active, Value::Histogram) {
+                    histogram = LegacyHistogram::default();
+                }
+                histogram.read(wire.bytes()?)?;
+                active = Value::Histogram;
+            }
+            26 | 50 => {
                 wire.bytes()?;
                 active = Value::Other;
             }
@@ -227,6 +257,20 @@ fn value<'a>(data: &'a [u8], items: &mut Vec<Item<'a>>) -> Result<()> {
             if let Some(value) = tensor.number() {
                 reserve_items(items, 1)?;
                 items.push(Item::Scalar { tag: name, value });
+            }
+        }
+        Value::Histogram => {
+            if let Some(buckets) = histogram.buckets(*histogram_budget) {
+                *histogram_budget -= buckets.len();
+                reserve_items(items, 1)?;
+                items.push(Item::Histogram { tag: name, buckets });
+            }
+        }
+        Value::Tensor if plugin == "histograms" => {
+            if let Some(buckets) = tensor.histogram(tensor_fields, *histogram_budget)? {
+                *histogram_budget -= buckets.len();
+                reserve_items(items, 1)?;
+                items.push(Item::Histogram { tag: name, buckets });
             }
         }
         _ => {}
@@ -271,9 +315,96 @@ fn read_metadata<'a>(data: &'a [u8], plugin: &mut &'a str) -> Result<()> {
 }
 
 #[derive(Default)]
+struct LegacyHistogram {
+    min: f64,
+    max: f64,
+    limits: Vec<f64>,
+    counts: Vec<f64>,
+}
+
+impl LegacyHistogram {
+    fn read(&mut self, data: &[u8]) -> Result<()> {
+        let mut wire = Wire::new(data);
+        while let Some(tag) = wire.next()? {
+            match tag {
+                9 => self.min = f64::from_bits(wire.fixed64()?),
+                17 => self.max = f64::from_bits(wire.fixed64()?),
+                49 => self.add_double(f64::from_bits(wire.fixed64()?), false)?,
+                50 => self.read_doubles(wire.bytes()?, false)?,
+                57 => self.add_double(f64::from_bits(wire.fixed64()?), true)?,
+                58 => self.read_doubles(wire.bytes()?, true)?,
+                _ => wire.skip(tag, 0)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn read_doubles(&mut self, data: &[u8], counts: bool) -> Result<()> {
+        let values = if counts {
+            &mut self.counts
+        } else {
+            &mut self.limits
+        };
+        if data.len() % 8 != 0 {
+            return Err(Error::UnexpectedEndOfBuffer);
+        }
+        let mut wire = Wire::new(data);
+        while !wire.reader.is_eof() {
+            if values.len() == MAX_ITEMS {
+                return Err(Error::Message("too many histogram buckets".into()));
+            }
+            values.push(f64::from_bits(wire.fixed64()?));
+        }
+        Ok(())
+    }
+    fn add_double(&mut self, value: f64, counts: bool) -> Result<()> {
+        let values = if counts {
+            &mut self.counts
+        } else {
+            &mut self.limits
+        };
+        if values.len() == MAX_ITEMS {
+            return Err(Error::Message("too many histogram buckets".into()));
+        }
+        values.push(value);
+        Ok(())
+    }
+
+    fn buckets(&self, budget: usize) -> Option<Vec<[f64; 3]>> {
+        let Some(start) = self.counts.iter().position(|count| *count > 0.0) else {
+            return Some(Vec::new());
+        };
+        let end = self.counts.iter().rposition(|count| *count > 0.0).unwrap();
+        let inner_count = (end - start).min(self.limits.len().saturating_sub(start));
+        let full_count = (end - start + 1).min(inner_count + 1);
+        if full_count > budget {
+            return None;
+        }
+        let mut buckets = Vec::with_capacity(full_count);
+        for offset in 0..full_count {
+            buckets.push([
+                if offset == 0 {
+                    self.min
+                } else {
+                    self.limits[start + offset - 1]
+                },
+                if offset == inner_count {
+                    self.max
+                } else {
+                    self.limits[start + offset]
+                },
+                self.counts[start + offset],
+            ]);
+        }
+        Some(buckets)
+    }
+}
+
+#[derive(Default)]
 struct Shape {
     rank: usize,
     first: u64,
+    second: u64,
     not_singleton: bool,
     unknown_rank: bool,
 }
@@ -295,8 +426,10 @@ impl Shape {
                             _ => dim.skip(field, 0)?,
                         }
                     }
-                    if self.rank == 0 {
-                        self.first = size;
+                    match self.rank {
+                        0 => self.first = size,
+                        1 => self.second = size,
+                        _ => {}
                     }
                     self.rank += 1;
                     self.not_singleton |= size != 1;
@@ -458,6 +591,168 @@ impl<'a> Tensor<'a> {
             23 => Number::Uint(raw),
             _ => unreachable!(),
         })
+    }
+    fn histogram(&self, fields: &'a [u8], bucket_budget: usize) -> Result<Option<Vec<[f64; 3]>>> {
+        if self.shape.unknown_rank
+            || self.shape.rank != 2
+            || self.shape.second != 3
+            || self.shape.first > bucket_budget as u64
+        {
+            return Ok(None);
+        }
+        let (field, wire_type, width) = match self.dtype {
+            1 => (5, 5, 4),
+            2 => (6, 1, 8),
+            3 | 13 => (7, 0, 4),
+            4 | 12 | 6 | 11 => (7, 0, 1),
+            5 | 15 | 16 | 17 => (7, 0, 2),
+            9 => (10, 0, 8),
+            14 | 19 => (13, 0, 2),
+            22 => (16, 0, 4),
+            23 => (17, 0, 8),
+            _ => return Ok(None),
+        };
+        let elements = usize::try_from(self.shape.first)
+            .ok()
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| Error::Message("invalid histogram tensor shape".into()))?;
+        let bytes = elements
+            .checked_mul(width)
+            .ok_or_else(|| Error::Message("invalid histogram tensor size".into()))?;
+        let mut values = Vec::new();
+        if self.content.is_empty() {
+            let mut wire = Wire::new(fields);
+            while let Some(tag) = wire.next()? {
+                if tag >> 3 != 8 {
+                    wire.skip(tag, 0)?;
+                    continue;
+                }
+                let mut tensor = Wire::new(wire.bytes()?);
+                while let Some(tag) = tensor.next()? {
+                    if tag >> 3 != field {
+                        tensor.skip(tag, 0)?;
+                        continue;
+                    }
+                    match tag & 7 {
+                        2 => {
+                            let packed = tensor.bytes()?;
+                            if wire_type == 1 || wire_type == 5 {
+                                let item_width = if wire_type == 5 { 4 } else { 8 };
+                                if packed.len() % item_width != 0 {
+                                    return Ok(None);
+                                }
+                                let mut packed_wire = Wire::new(packed);
+                                while !packed_wire.reader.is_eof() {
+                                    values.push(if item_width == 4 {
+                                        u64::from(packed_wire.fixed32()?)
+                                    } else {
+                                        packed_wire.fixed64()?
+                                    });
+                                    if values.len() > elements.max(1) {
+                                        return Ok(None);
+                                    }
+                                }
+                            } else {
+                                let mut packed_wire = Wire::new(packed);
+                                while !packed_wire.reader.is_eof() {
+                                    values.push(packed_wire.varint()?);
+                                    if values.len() > elements.max(1) {
+                                        return Ok(None);
+                                    }
+                                }
+                            }
+                        }
+                        0 if wire_type == 0 => {
+                            values.push(tensor.varint()?);
+                            if values.len() > elements.max(1) {
+                                return Ok(None);
+                            }
+                        }
+                        1 if wire_type == 1 => {
+                            values.push(tensor.fixed64()?);
+                            if values.len() > elements.max(1) {
+                                return Ok(None);
+                            }
+                        }
+                        5 if wire_type == 5 => {
+                            values.push(u64::from(tensor.fixed32()?));
+                            if values.len() > elements.max(1) {
+                                return Ok(None);
+                            }
+                        }
+                        _ => tensor.skip(tag, 0)?,
+                    }
+                }
+            }
+            if values.len() == 1 && elements != 1 {
+                let broadcast_width = if self.dtype == 14 { 4 } else { width };
+                let Some(broadcast_size) = elements.checked_mul(broadcast_width) else {
+                    return Ok(None);
+                };
+                if broadcast_size > MAX_REPEATED_TENSOR_BYTES {
+                    return Ok(None);
+                }
+                values.resize(elements, values[0]);
+            }
+            if values.len() != elements {
+                return Ok(None);
+            }
+            let fits = match self.dtype {
+                4 | 12 => values
+                    .iter()
+                    .all(|raw| (0..=u8::MAX as i32).contains(&(*raw as i32))),
+                5 | 15 => values
+                    .iter()
+                    .all(|raw| (i16::MIN as i32..=i16::MAX as i32).contains(&(*raw as i32))),
+                6 | 11 => values
+                    .iter()
+                    .all(|raw| (i8::MIN as i32..=i8::MAX as i32).contains(&(*raw as i32))),
+                14 | 16 | 17 | 19 => values
+                    .iter()
+                    .all(|raw| (0..=u16::MAX as i32).contains(&(*raw as i32))),
+                22 => values.iter().all(|raw| *raw <= u32::MAX as u64),
+                _ => true,
+            };
+            if !fits {
+                return Ok(None);
+            }
+        } else if self.content.len() != bytes {
+            return Ok(None);
+        }
+        let get = |index: usize| -> u64 {
+            if self.content.is_empty() {
+                values[index]
+            } else {
+                let start = index * width;
+                let mut raw = [0u8; 8];
+                raw[..width].copy_from_slice(&self.content[start..start + width]);
+                u64::from_le_bytes(raw)
+            }
+        };
+        let mut buckets = Vec::with_capacity(self.shape.first as usize);
+        for row in 0..self.shape.first as usize {
+            let mut bucket = [0.0; 3];
+            for (col, value) in bucket.iter_mut().enumerate() {
+                let raw = get(row * 3 + col);
+                *value = match self.dtype {
+                    1 => f32::from_bits(raw as u32) as f64,
+                    2 => f64::from_bits(raw),
+                    3 | 13 => raw as u32 as i32 as f64,
+                    4 | 12 => raw as u8 as f64,
+                    5 | 15 => raw as u16 as i16 as f64,
+                    6 | 11 => raw as u8 as i8 as f64,
+                    9 => raw as i64 as f64,
+                    14 => f32::from_bits((raw as u32) << 16) as f64,
+                    16 | 17 => raw as u16 as f64,
+                    19 => half(raw as u16),
+                    22 => raw as u32 as f64,
+                    23 => raw as f64,
+                    _ => unreachable!(),
+                };
+            }
+            buckets.push(bucket);
+        }
+        Ok(Some(buckets))
     }
 
     fn images(
@@ -714,5 +1009,188 @@ mod tests {
         let event = decode(&data).unwrap();
         assert!(event.items.is_empty());
         assert!(!event.has_values);
+    }
+    fn f64_field(number: u32, values: &[f64], packed: bool) -> Vec<u8> {
+        if packed {
+            let mut raw = Vec::new();
+            for value in values {
+                raw.extend(value.to_le_bytes());
+            }
+            bytes_field(number, &raw)
+        } else {
+            let mut raw = Vec::new();
+            for value in values {
+                raw.extend(varint(u64::from(number << 3 | 1)));
+                raw.extend(value.to_le_bytes());
+            }
+            raw
+        }
+    }
+
+    fn histogram_value(name: &[u8], histogram: &[u8]) -> Vec<u8> {
+        let mut value = bytes_field(1, name);
+        value.extend(bytes_field(5, histogram));
+        value
+    }
+
+    fn tf2_histogram_value(name: &[u8], tensor: &[u8]) -> Vec<u8> {
+        let metadata = bytes_field(1, &bytes_field(1, b"histograms"));
+        let mut value = bytes_field(1, name);
+        value.extend(bytes_field(8, tensor));
+        value.extend(bytes_field(9, &metadata));
+        value
+    }
+
+    #[test]
+    fn reads_tf1_histogram_and_merges_messages() {
+        let mut first = Vec::new();
+        first.extend(varint(9));
+        first.extend(1.0f64.to_le_bytes());
+        first.extend(f64_field(6, &[1.0, 2.0, 3.0, 4.0], true));
+        let mut second = Vec::new();
+        second.push(17);
+        second.extend(5.0f64.to_le_bytes());
+        second.extend(f64_field(7, &[0.0, 2.0, 0.0, 3.0, 0.0], false));
+        let mut value = bytes_field(1, b"loss");
+        value.extend(bytes_field(5, &first));
+        value.extend(bytes_field(5, &second));
+        let bytes = scalar_event(&value);
+        let event = decode(&bytes).unwrap();
+        assert_eq!(event.items.len(), 1);
+        match &event.items[0] {
+            Item::Histogram { tag, buckets } => {
+                assert_eq!(*tag, "loss");
+                assert_eq!(
+                    buckets,
+                    &[[1.0, 2.0, 2.0], [2.0, 3.0, 0.0], [3.0, 5.0, 3.0]]
+                );
+            }
+            _ => panic!("expected TF1 histogram"),
+        }
+    }
+
+    #[test]
+    fn reads_tf2_histogram_from_mixed_repeated_encoding() {
+        let mut shape = bytes_field(2, &[8, 2]);
+        shape.extend(bytes_field(2, &[8, 3]));
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &shape));
+        let mut packed = Vec::new();
+        for value in [1.0f32, 2.0, 3.0] {
+            packed.extend(value.to_le_bytes());
+        }
+        tensor.extend(bytes_field(5, &packed));
+        for value in [4.0f32, 5.0, 6.0] {
+            tensor.push(45);
+            tensor.extend(value.to_le_bytes());
+        }
+        let bytes = scalar_event(&tf2_histogram_value(b"dist", &tensor));
+        let event = decode(&bytes).unwrap();
+        assert_eq!(event.items.len(), 1);
+        match &event.items[0] {
+            Item::Histogram { tag, buckets } => {
+                assert_eq!(*tag, "dist");
+                assert_eq!(buckets, &[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+            }
+            _ => panic!("expected TF2 histogram"),
+        }
+    }
+
+    #[test]
+    fn tf2_histogram_content_takes_precedence_over_repeated_values() {
+        let shape = bytes_field(2, &[8, 1]);
+        let shape = [shape.as_slice(), &[0x12, 2, 8, 3]].concat();
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &shape));
+        tensor.extend(bytes_field(5, &[0, 0, 0, 0]));
+        let mut content = Vec::new();
+        for value in [7.0f32, 8.0, 9.0] {
+            content.extend(value.to_le_bytes());
+        }
+        tensor.extend(bytes_field(4, &content));
+        let bytes = scalar_event(&tf2_histogram_value(b"dist", &tensor));
+        let event = decode(&bytes).unwrap();
+        match &event.items[0] {
+            Item::Histogram { buckets, .. } => assert_eq!(buckets, &[[7.0, 8.0, 9.0]]),
+            _ => panic!("expected TF2 histogram"),
+        }
+    }
+
+    #[test]
+    fn reads_histogram_half_val_at_its_declared_precision() {
+        let shape = [bytes_field(2, &[8, 1]), bytes_field(2, &[8, 3])].concat();
+        for (dtype, words) in [
+            (14, [0xbf80, 0x3fc0, 0x4020]),
+            (19, [0xbc00, 0x3e00, 0x4100]),
+        ] {
+            let mut tensor = vec![8, dtype];
+            tensor.extend(bytes_field(2, &shape));
+            tensor.extend(bytes_field(
+                13,
+                &words.into_iter().flat_map(varint).collect::<Vec<_>>(),
+            ));
+            let bytes = scalar_event(&tf2_histogram_value(b"dist", &tensor));
+            let event = decode(&bytes).unwrap();
+            match event.items.as_slice() {
+                [Item::Histogram { buckets, .. }] => assert_eq!(buckets, &[[-1.0, 1.5, 2.5]]),
+                _ => panic!("expected half precision histogram"),
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_tf2_histogram_with_oversized_declared_shape() {
+        let mut dim = vec![8];
+        dim.extend(varint(MAX_ITEMS as u64 + 1));
+        let shape = [bytes_field(2, &dim), bytes_field(2, &[8, 3])].concat();
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &shape));
+        let bytes = scalar_event(&tf2_histogram_value(b"large", &tensor));
+        let event = decode(&bytes).unwrap();
+        assert!(event.items.is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_packed_histogram_wire() {
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(
+            2,
+            &[bytes_field(2, &[8, 1]), bytes_field(2, &[8, 3])].concat(),
+        ));
+        tensor.extend(bytes_field(5, &[1, 2, 3]));
+        let value = tf2_histogram_value(b"bad", &tensor);
+        assert!(decode(&scalar_event(&value)).is_err());
+    }
+    #[test]
+    fn tf1_histogram_with_missing_limits_keeps_available_bucket() {
+        let mut histogram = Vec::new();
+        histogram.extend(varint(9));
+        histogram.extend(1.0f64.to_le_bytes());
+        histogram.extend(varint(17));
+        histogram.extend(4.0f64.to_le_bytes());
+        histogram.extend(f64_field(7, &[2.0, 3.0], true));
+        let bytes = scalar_event(&histogram_value(b"partial", &histogram));
+        let event = decode(&bytes).unwrap();
+        match &event.items[0] {
+            Item::Histogram { buckets, .. } => assert_eq!(buckets, &[[1.0, 4.0, 2.0]]),
+            _ => panic!("expected TF1 histogram"),
+        }
+    }
+
+    #[test]
+    fn histogram_oneof_is_replaced_by_later_scalar() {
+        let mut value = histogram_value(b"loss", &f64_field(7, &[1.0], true));
+        value.push(21);
+        value.extend(2.0f32.to_bits().to_le_bytes());
+        let bytes = scalar_event(&value);
+        let event = decode(&bytes).unwrap();
+        assert_eq!(event.items.len(), 1);
+        assert!(matches!(
+            event.items[0],
+            Item::Scalar {
+                value: Number::Float(2.0),
+                ..
+            }
+        ));
     }
 }

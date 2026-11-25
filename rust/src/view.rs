@@ -9,11 +9,13 @@ use std::sync::Arc;
 use rayon::ThreadPool;
 
 use crate::event::{self, Item, Number};
+use crate::histogram::{self, Observation};
 use crate::record;
 use crate::source::{Root, Shard, Source};
+use crate::table::{self, Format};
 
 pub(crate) enum Content {
-    Text(String),
+    Bytes(Vec<u8>),
     Span {
         source: Arc<Source>,
         offset: u64,
@@ -24,7 +26,7 @@ pub(crate) enum Content {
 impl Content {
     pub fn len(&self) -> u64 {
         match self {
-            Self::Text(text) => text.len() as u64,
+            Self::Bytes(data) => data.len() as u64,
             Self::Span { len, .. } => *len,
         }
     }
@@ -151,22 +153,44 @@ struct Row {
     value: Number,
 }
 
+pub(crate) struct Options {
+    pub raw: bool,
+    pub histograms: Vec<Format>,
+}
+
+type Scalars = BTreeMap<String, Vec<Row>>;
+type Histograms = BTreeMap<String, BTreeMap<i64, Vec<Observation>>>;
+type Markers = BTreeMap<String, BTreeMap<i64, Option<i64>>>;
+
+#[derive(Default)]
+struct Index {
+    dir: Dir,
+    scalars: Scalars,
+    histograms: Histograms,
+}
+
 pub(crate) fn index(
     root: &Root,
     shards: &[Shard],
     pool: &ThreadPool,
-    raw: bool,
+    options: &Options,
 ) -> io::Result<Dir> {
-    let mut dir = Dir::default();
-    let mut scalars = BTreeMap::<String, Vec<Row>>::new();
+    let mut index = Index::default();
     for shard in shards {
-        index_shard(root, shard, pool, raw, &mut dir, &mut scalars).map_err(|err| {
+        index_shard(root, shard, pool, options.raw, &mut index).map_err(|err| {
             io::Error::new(err.kind(), format!("{}: {err}", shard.path.display()))
         })?;
     }
+    let Index {
+        mut dir,
+        mut scalars,
+        histograms,
+    } = index;
+    let markers = markers(&mut scalars);
     if !scalars.is_empty() {
-        write_scalars(dir.dir("scalars".into()), scalars);
+        write_scalars(dir.dir("scalars".into()), scalars, &markers);
     }
+    write_histograms(&mut dir, histograms, &markers, &options.histograms)?;
     Ok(dir)
 }
 
@@ -175,8 +199,7 @@ fn index_shard(
     shard: &Shard,
     pool: &ThreadPool,
     raw: bool,
-    dir: &mut Dir,
-    scalars: &mut BTreeMap<String, Vec<Row>>,
+    index: &mut Index,
 ) -> io::Result<()> {
     let source = Arc::new(root.source(shard)?);
     let mut first = None;
@@ -191,7 +214,7 @@ fn index_shard(
             },
             |(frame, event)| {
                 if raw {
-                    dir.dir("raw".into()).dir(name.clone()).file(
+                    index.dir.dir("raw".into()).dir(name.clone()).file(
                         format!("{:020}.tfrecord", frame.offset),
                         Content::Span {
                             source: source.clone(),
@@ -218,10 +241,10 @@ fn index_shard(
                                 relative: time - first.unwrap_or(f64::NAN),
                                 value,
                             };
-                            if let Some(rows) = scalars.get_mut(tag) {
+                            if let Some(rows) = index.scalars.get_mut(tag) {
                                 rows.push(row);
                             } else {
-                                scalars.insert(tag.to_owned(), vec![row]);
+                                index.scalars.insert(tag.to_owned(), vec![row]);
                             }
                         }
                         Item::Image { tag, data, sample } if supported_tag(tag) => {
@@ -236,7 +259,7 @@ fn index_shard(
                             let offset = frame.offset
                                 + 12
                                 + (data.as_ptr() as usize - frame.data.as_ptr() as usize) as u64;
-                            dir.dir(kind.into()).tag(tag).file(
+                            index.dir.dir(kind.into()).tag(tag).file(
                                 name,
                                 Content::Span {
                                     source: source.clone(),
@@ -244,6 +267,21 @@ fn index_shard(
                                     len: data.len() as u64,
                                 },
                             );
+                        }
+                        Item::Histogram { tag, buckets }
+                            if !buckets.is_empty() && supported_tag(tag) =>
+                        {
+                            let observation = Observation {
+                                buckets,
+                                time,
+                                relative: time - first.unwrap_or(f64::NAN),
+                            };
+                            let steps = if let Some(steps) = index.histograms.get_mut(tag) {
+                                steps
+                            } else {
+                                index.histograms.entry(tag.to_owned()).or_default()
+                            };
+                            steps.entry(step).or_default().push(observation);
                         }
                         _ => {}
                     }
@@ -262,9 +300,9 @@ fn index_shard(
     Ok(())
 }
 
-fn write_scalars(dir: &mut Dir, mut series: BTreeMap<String, Vec<Row>>) {
-    let mut markers = BTreeMap::<String, BTreeMap<i64, Option<i64>>>::new();
-    for (tag, rows) in &mut series {
+fn markers(series: &mut Scalars) -> Markers {
+    let mut markers = Markers::new();
+    for (tag, rows) in series {
         rows.sort_by_key(|row| row.step);
         let scope = if tag == "epoch" {
             Some("")
@@ -281,6 +319,48 @@ fn write_scalars(dir: &mut Dir, mut series: BTreeMap<String, Vec<Row>>) {
             );
         }
     }
+    markers
+}
+
+fn epochs<'a>(markers: &'a Markers, tag: &str) -> impl Fn(i64) -> Option<i64> + use<'a> {
+    let scoped = tag.split('/').next().and_then(|head| markers.get(head));
+    let global = markers.get("");
+    move |step| {
+        [scoped, global]
+            .into_iter()
+            .flatten()
+            .find_map(|rows| rows.range(..=step).next_back().map(|(_, epoch)| *epoch))
+            .flatten()
+    }
+}
+
+fn write_histograms(
+    dir: &mut Dir,
+    histograms: Histograms,
+    markers: &Markers,
+    formats: &[Format],
+) -> io::Result<()> {
+    for (tag, steps) in histograms {
+        let epoch = epochs(markers, &tag);
+        for (step, observations) in steps {
+            for (kind, columns) in ["histograms", "distributions"]
+                .into_iter()
+                .zip(histogram::tables(step, epoch(step), &observations))
+            {
+                let dir = dir.dir(kind.into()).tag(&tag);
+                for &format in formats {
+                    dir.file(
+                        format!("{step:06}.{}", format.ext()),
+                        Content::Bytes(table::render(&columns, format)?),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_scalars(dir: &mut Dir, series: Scalars, markers: &Markers) {
     let [
         mut epoch_buf,
         mut step_buf,
@@ -289,15 +369,7 @@ fn write_scalars(dir: &mut Dir, mut series: BTreeMap<String, Vec<Row>>) {
         mut value_buf,
     ] = std::array::from_fn(|_| String::new());
     for (tag, rows) in series {
-        let scoped = tag.split('/').next().and_then(|head| markers.get(head));
-        let global = markers.get("");
-        let epoch = |step| {
-            [scoped, global]
-                .into_iter()
-                .flatten()
-                .find_map(|rows| rows.range(..=step).next_back().map(|(_, epoch)| *epoch))
-                .flatten()
-        };
+        let epoch = epochs(markers, &tag);
         let (parent, leaf) = tag
             .rsplit_once('/')
             .map_or((None, tag.as_str()), |(parent, leaf)| (Some(parent), leaf));
@@ -325,8 +397,8 @@ fn write_scalars(dir: &mut Dir, mut series: BTreeMap<String, Vec<Row>>) {
             .expect("formatting a string");
         }
         json.push_str("]\n");
-        parent.file(format!("{name}.json"), Content::Text(json));
-        parent.file(format!("{name}.tsv"), Content::Text(tsv));
+        parent.file(format!("{name}.json"), Content::Bytes(json.into_bytes()));
+        parent.file(format!("{name}.tsv"), Content::Bytes(tsv.into_bytes()));
     }
 }
 
@@ -361,7 +433,9 @@ fn cells(buf: &mut String, value: Option<Number>) -> (&str, &str) {
 
 pub(crate) fn run_name(path: &Path) -> impl Iterator<Item = String> + '_ {
     path.iter().map(|name| match name.to_str() {
-        Some("images" | "videos" | "scalars" | "raw") => format!("~{}", name.to_string_lossy()),
+        Some("images" | "videos" | "scalars" | "histograms" | "distributions" | "raw") => {
+            format!("~{}", name.to_string_lossy())
+        }
         _ => part(name),
     })
 }
