@@ -46,6 +46,12 @@ pub(crate) enum Number {
     Bool(bool),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Cell {
+    Real(Number),
+    Complex { real: f64, imag: f64, single: bool },
+}
+
 #[derive(Clone)]
 pub(crate) struct Array<'a> {
     shape: Vec<u64>,
@@ -62,7 +68,26 @@ impl Array<'_> {
         self.shape.iter().fold(1usize, |n, &dim| n * dim as usize)
     }
 
-    pub(crate) fn number(&self, index: usize) -> Number {
+    pub(crate) fn cell(&self, index: usize) -> Cell {
+        let (real, imag, single) = match self.dtype {
+            8 => {
+                let bytes = &self.data[index * 8..][..8];
+                let real = f32::from_le_bytes(bytes[..4].try_into().unwrap());
+                let imag = f32::from_le_bytes(bytes[4..].try_into().unwrap());
+                (f64::from(real), f64::from(imag), true)
+            }
+            18 => {
+                let bytes = &self.data[index * 16..][..16];
+                let real = f64::from_le_bytes(bytes[..8].try_into().unwrap());
+                let imag = f64::from_le_bytes(bytes[8..].try_into().unwrap());
+                (real, imag, false)
+            }
+            _ => return Cell::Real(self.number(index)),
+        };
+        Cell::Complex { real, imag, single }
+    }
+
+    fn number(&self, index: usize) -> Number {
         let width = numeric_dtype(self.dtype).unwrap().width;
         let bytes = &self.data[index * width..(index + 1) * width];
         let mut raw = [0u8; 8];
@@ -631,6 +656,10 @@ impl<'a> Tensor<'a> {
         let mut unknown_rank = false;
         let mut invalid_values = false;
         let mut values = Vec::new();
+        let part_width = match self.dtype {
+            8 | 18 => spec.source_width / 2,
+            _ => spec.source_width,
+        };
         let mut outer = Wire::new(fields);
         while let Some(tag) = outer.next()? {
             if tag != 66 {
@@ -679,7 +708,7 @@ impl<'a> Tensor<'a> {
                             {
                                 invalid_values = true;
                             } else {
-                                values.extend_from_slice(&raw.to_le_bytes()[..spec.source_width]);
+                                values.extend_from_slice(&raw.to_le_bytes()[..part_width]);
                             }
                         };
                         match field & 7 {
@@ -1042,10 +1071,12 @@ fn numeric_dtype(dtype: u32) -> Option<NumericDtype> {
         4 | 12 => (1, 1, "|u1", (7, 0)),
         5 | 15 => (2, 2, "<i2", (7, 0)),
         6 | 11 => (1, 1, "|i1", (7, 0)),
+        8 => (8, 8, "<c8", (9, 5)),
         9 => (8, 8, "<i8", (10, 0)),
         10 => (1, 1, "|b1", (11, 0)),
         14 => (4, 2, "<f4", (13, 0)),
         16 | 17 => (2, 2, "<u2", (7, 0)),
+        18 => (16, 16, "<c16", (12, 1)),
         19 => (2, 2, "<f2", (13, 0)),
         22 => (4, 4, "<u4", (16, 0)),
         23 => (8, 8, "<u8", (17, 0)),
@@ -1567,6 +1598,41 @@ mod tests {
                 (65_536, []) => {}
                 _ => panic!("expected only the representable uint16 value"),
             }
+        }
+    }
+
+    #[test]
+    fn pr_curve_preserves_complex_component_pairs_in_npy() {
+        for (dtype, field, dtype_name, data) in [
+            (
+                8,
+                9,
+                "<c8",
+                [1.75f32.to_le_bytes(), (-2.5f32).to_le_bytes()].concat(),
+            ),
+            (
+                18,
+                4,
+                "<c16",
+                [1.75f64.to_le_bytes(), (-2.5f64).to_le_bytes()].concat(),
+            ),
+        ] {
+            let mut tensor = vec![8, dtype];
+            tensor.extend(bytes_field(2, &tensor_shape(&[1])));
+            tensor.extend(bytes_field(field, &data));
+            let bytes = scalar_event(&pr_curve_value(b"complex", &tensor, b"pr_curves"));
+            let event = decode(&bytes).unwrap();
+            let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+                panic!("expected complex PR curve");
+            };
+            let npy = array.clone().npy().unwrap();
+            let header = 10 + usize::from(u16::from_le_bytes([npy[8], npy[9]]));
+            assert!(
+                std::str::from_utf8(&npy[10..header])
+                    .unwrap()
+                    .contains(dtype_name)
+            );
+            assert_eq!(&npy[header..], data.as_slice());
         }
     }
 

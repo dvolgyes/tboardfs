@@ -4,7 +4,7 @@ use clap::ValueEnum;
 use npyz::WriterBuilder;
 use zip::write::SimpleFileOptions;
 
-use crate::event::Number;
+use crate::event::{Cell, Number};
 
 pub(crate) enum Column {
     Int(&'static str, Vec<i64>),
@@ -67,7 +67,7 @@ pub(crate) fn render(columns: &[Column], format: Format) -> io::Result<Vec<u8>> 
         columns.iter().map(Column::name),
         rows,
         format,
-        |row, col| columns[col].number(row),
+        |row, col| Cell::Real(columns[col].number(row)),
     )
 }
 
@@ -75,7 +75,7 @@ pub(crate) fn render_rows<'a>(
     names: impl Iterator<Item = &'a str> + Clone,
     rows: usize,
     format: Format,
-    value: impl Fn(usize, usize) -> Number,
+    value: impl Fn(usize, usize) -> Cell,
 ) -> io::Result<Vec<u8>> {
     match format {
         Format::Json => render_json(names, rows, value),
@@ -90,7 +90,7 @@ pub(crate) fn render_rows<'a>(
 fn render_json<'a>(
     names: impl Iterator<Item = &'a str> + Clone,
     rows: usize,
-    value: impl Fn(usize, usize) -> Number,
+    value: impl Fn(usize, usize) -> Cell,
 ) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
     if rows == 0 {
@@ -109,7 +109,7 @@ fn render_json<'a>(
             output.extend_from_slice(b"    ");
             write_json_string(&mut output, name)?;
             output.extend_from_slice(b": ");
-            write_number(&mut output, value(row, index), true)?;
+            write_cell(&mut output, value(row, index), true)?;
         }
         output.extend_from_slice(b"\n  }");
         if row + 1 < rows {
@@ -123,7 +123,10 @@ fn render_json<'a>(
 
 fn write_json_string(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
     output.push(b'"');
-    if !value.bytes().any(|byte| byte < 0x20 || matches!(byte, b'"' | b'\\')) {
+    if !value
+        .bytes()
+        .any(|byte| byte < 0x20 || matches!(byte, b'"' | b'\\'))
+    {
         output.extend_from_slice(value.as_bytes());
         output.push(b'"');
         return Ok(());
@@ -146,6 +149,52 @@ fn write_json_string(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
     }
     output.push(b'"');
     Ok(())
+}
+
+fn write_cell(output: &mut Vec<u8>, value: Cell, json: bool) -> io::Result<()> {
+    match value {
+        Cell::Real(value) => write_number(output, value, json),
+        Cell::Complex { real, imag, .. } if json => {
+            output.push(b'[');
+            write_float(output, real, true)?;
+            output.extend_from_slice(b", ");
+            write_float(output, imag, true)?;
+            output.push(b']');
+            Ok(())
+        }
+        Cell::Complex { real, imag, single } => {
+            if real.is_nan() || imag.is_nan() {
+                output.extend_from_slice(b"nan");
+                return Ok(());
+            }
+            let include_real = real != 0.0 || real.is_sign_negative();
+            if include_real {
+                output.push(b'(');
+                write_component(output, real, single);
+            }
+            if imag.is_sign_negative() {
+                output.push(b'-');
+            } else if include_real {
+                output.push(b'+');
+            }
+            write_component(output, imag.abs(), single);
+            output.push(b'j');
+            if include_real {
+                output.push(b')');
+            }
+            Ok(())
+        }
+    }
+}
+
+fn write_component(output: &mut Vec<u8>, value: f64, single: bool) {
+    let mut buffer = ryu::Buffer::new();
+    let text = if single {
+        buffer.format(value as f32)
+    } else {
+        buffer.format(value)
+    };
+    output.extend_from_slice(text.strip_suffix(".0").unwrap_or(text).as_bytes());
 }
 
 fn write_number(output: &mut Vec<u8>, value: Number, json: bool) -> io::Result<()> {
@@ -182,7 +231,7 @@ fn render_text<'a>(
     names: impl Iterator<Item = &'a str> + Clone,
     rows: usize,
     format: Format,
-    value: impl Fn(usize, usize) -> Number,
+    value: impl Fn(usize, usize) -> Cell,
 ) -> io::Result<Vec<u8>> {
     let separator = if format == Format::Tsv { b'\t' } else { b',' };
     let mut output = Vec::new();
@@ -198,7 +247,7 @@ fn render_text<'a>(
             if index > 0 {
                 output.push(separator);
             }
-            write_number(&mut output, value(row, index), false)?;
+            write_cell(&mut output, value(row, index), false)?;
         }
         output.push(b'\n');
     }

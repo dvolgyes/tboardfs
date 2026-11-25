@@ -1,7 +1,7 @@
 use std::fmt::Write;
 use std::io;
 
-use crate::event::{Array, Number};
+use crate::event::{Array, Cell, Number};
 use crate::table::{Format, render_rows};
 
 const NAMES: [&str; 7] = [
@@ -24,13 +24,13 @@ pub(crate) fn render(array: &Array<'_>) -> io::Result<[(Format, Vec<u8>); 2]> {
         };
         views(NAMES.into_iter(), width, |row, col| {
             if col == 0 {
-                Number::Float(if width > 1 && row == width - 1 {
+                Cell::Real(Number::Float(if width > 1 && row == width - 1 {
                     1.0
                 } else {
                     row as f64 * spacing
-                })
+                }))
             } else {
-                array.number((col - 1) * width + row)
+                array.cell((col - 1) * width + row)
             }
         })
     } else {
@@ -43,7 +43,7 @@ pub(crate) fn render(array: &Array<'_>) -> io::Result<[(Format, Vec<u8>); 2]> {
             writeln!(names, "value_{col}").expect("formatting a string");
         }
         views(names.lines(), array.len() / width, |row, col| {
-            array.number(row * width + col)
+            array.cell(row * width + col)
         })
     }
 }
@@ -51,7 +51,7 @@ pub(crate) fn render(array: &Array<'_>) -> io::Result<[(Format, Vec<u8>); 2]> {
 fn views<'a>(
     names: impl Iterator<Item = &'a str> + Clone,
     rows: usize,
-    value: impl Fn(usize, usize) -> Number,
+    value: impl Fn(usize, usize) -> Cell,
 ) -> io::Result<[(Format, Vec<u8>); 2]> {
     Ok([
         (
