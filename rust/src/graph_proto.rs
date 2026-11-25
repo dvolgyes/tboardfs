@@ -11,16 +11,29 @@ const MAX_DEPTH: usize = 100;
 const MAX_VALUES: usize = 1_000_000;
 
 pub(crate) fn graph_from_meta(data: &[u8]) -> Option<Vec<u8>> {
+    let mut meta = parse(data, 0)?;
+    match meta.fields.remove(&2) {
+        Some((_, Value::Child(graph))) => encode(*graph),
+        None => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+pub(crate) fn normalize_graph(data: &[u8]) -> Option<Vec<u8>> {
+    encode(parse(data, 1)?)
+}
+
+fn parse(data: &[u8], schema: usize) -> Option<Message<'_>> {
     if data.len() > MAX_BYTES {
         return None;
     }
     let mut budget = MAX_VALUES;
-    let mut meta = Message::default();
-    meta.merge(0, data, 0, &mut budget)?;
-    let Some((_, Value::Child(mut graph))) = meta.fields.remove(&2) else {
-        return Some(Vec::new());
-    };
-    drop(meta);
+    let mut graph = Message::default();
+    graph.merge(schema, data, 0, &mut budget)?;
+    Some(graph)
+}
+
+fn encode(mut graph: Message<'_>) -> Option<Vec<u8>> {
     graph.measure();
     if graph.len > MAX_BYTES {
         return None;

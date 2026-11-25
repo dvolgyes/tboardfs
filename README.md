@@ -112,6 +112,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - TensorFlow 1 graph and meta-graph exports keep the original protobuf bytes.
 - If there is no written graph, `graphs/graph.pb` comes from the newest meta-graph if it is readable and within the
   graph export limit.
+- Tagged RunMetadata and TensorFlow 2 graph summaries expose the original records, with graph and profile companions
+  when the producer supplies the corresponding data.
 - Mesh summaries produce OBJ, binary PLY, NPZ arrays, and JSON metadata.
 - Histogram bucket and percentile tables default to JSON, TSV, and NPZ, with a comma-separated `--histogram-format`
   selection from `json,tsv,npz,csv`.

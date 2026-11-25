@@ -13,10 +13,12 @@ crc32c = "0.6.9"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 fuser = "0.19"
 npyz = { version = "0.8.4", default-features = false }
+prost-reflect = "0.16.5"
 quick-protobuf = "0.8.1"
 rayon = "1.12"
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 ryu = "1.0.23"
+serde_json = { version = "1.0.150", features = ["preserve_order"] }
 zip = { version = "4.6.1", default-features = false }
 
 [profile.release]

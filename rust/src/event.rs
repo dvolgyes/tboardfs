@@ -31,6 +31,11 @@ pub(crate) enum Item<'a> {
         meta: bool,
         data: &'a [u8],
     },
+    GraphSummary {
+        kind: GraphKind,
+        tag: &'a str,
+        data: &'a [u8],
+    },
     Scalar {
         tag: &'a str,
         value: Number,
@@ -76,6 +81,45 @@ pub(crate) enum TextKind {
     Text,
     Tensor,
     PrCurve,
+}
+
+pub(crate) enum GraphKind {
+    Keras,
+    Run { graph: bool, profile: bool },
+}
+
+impl GraphKind {
+    fn plugin(name: &str) -> Option<Self> {
+        let head = name.get(..6)?;
+        if !head.eq_ignore_ascii_case("graph_") {
+            return None;
+        }
+        let tail = &name[6..];
+        if tail.eq_ignore_ascii_case("keras_model") {
+            Some(Self::Keras)
+        } else if tail.eq_ignore_ascii_case("run_metadata") {
+            Some(Self::Run {
+                graph: true,
+                profile: true,
+            })
+        } else if tail.eq_ignore_ascii_case("run_metadata_graph") {
+            Some(Self::Run {
+                graph: true,
+                profile: false,
+            })
+        } else if tail.eq_ignore_ascii_case("tagged_run_metadata") {
+            Some(Self::Run {
+                graph: false,
+                profile: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn enabled(&self, content: &[u8]) -> bool {
+        content == b"1" || matches!(self, Self::Run { graph: false, .. })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -354,16 +398,39 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
                         meta: tag == 74,
                         data,
                     });
+                } else if tag == 66 {
+                    event.items.push(tagged_metadata(data)?);
                 }
                 histogram_budget = MAX_ITEMS;
                 pr_budget = MAX_PR_EVENT_CELLS;
                 generated_budget = MAX_GENERATED_TENSOR_BYTES;
-                event.has_values = false;
+                event.has_values = tag == 66;
             }
             _ => wire.skip(tag, 0)?,
         }
     }
     Ok(event)
+}
+
+fn tagged_metadata(data: &[u8]) -> Result<Item<'_>> {
+    let mut wire = Wire::new(data);
+    let mut tag = "";
+    let mut payload = &data[..0];
+    while let Some(field) = wire.next()? {
+        match field {
+            10 => tag = wire.string()?,
+            18 => payload = wire.bytes()?,
+            _ => wire.skip(field, 0)?,
+        }
+    }
+    Ok(Item::GraphSummary {
+        kind: GraphKind::Run {
+            graph: false,
+            profile: true,
+        },
+        tag,
+        data: payload,
+    })
 }
 
 fn summary<'a>(
@@ -515,6 +582,19 @@ fn value<'a>(
         Value::Tensor
             if tensor.dtype == DT_STRING || Media::plugin(plugin) == Some(Media::Video) =>
         {
+            if let Some(data) = tensor.first_string {
+                if let Some(kind) =
+                    GraphKind::plugin(plugin).filter(|kind| kind.enabled(plugin_content))
+                {
+                    reserve_items(items, 1)?;
+                    items.push(Item::GraphSummary {
+                        kind,
+                        tag: name,
+                        data,
+                    });
+                    return Ok(());
+                }
+            }
             let kind = Media::plugin(plugin).or_else(|| {
                 (plugin.is_empty()
                     && tensor.content.is_empty()
@@ -640,17 +720,6 @@ fn value<'a>(
 
 fn tensor_plugin(plugin: &str) -> bool {
     plugin.eq_ignore_ascii_case("tensors") || plugin.eq_ignore_ascii_case("tensor")
-}
-
-fn is_graph_plugin(plugin: &str) -> bool {
-    [
-        "graph_keras_model",
-        "graph_run_metadata",
-        "graph_run_metadata_graph",
-        "graph_tagged_run_metadata",
-    ]
-    .into_iter()
-    .any(|name| plugin.eq_ignore_ascii_case(name))
 }
 
 pub(crate) fn plugin_tab(plugin: &str) -> &'static str {
@@ -899,6 +968,7 @@ struct Tensor<'a> {
     content: &'a [u8],
     shape: Shape,
     numbers: [Repeated; 8],
+    first_string: Option<&'a [u8]>,
     strings: usize,
     not_image_envelope: bool,
     other_numbers: bool,
@@ -914,6 +984,9 @@ impl<'a> Tensor<'a> {
                 34 => self.content = wire.bytes()?,
                 66 => {
                     let data = wire.bytes()?;
+                    if self.strings == 0 {
+                        self.first_string = Some(data);
+                    }
                     if self.strings < 2 {
                         self.not_image_envelope |= !dimension(data);
                     } else {
@@ -1371,7 +1444,7 @@ impl<'a> Tensor<'a> {
     ) -> Result<()> {
         if (self.strings == 0 && self.content.len() < LARGE_TENSOR && self.dtype != 4)
             || Media::plugin(plugin).is_some()
-            || is_graph_plugin(plugin)
+            || GraphKind::plugin(plugin).is_some()
             || !matches!(plugin_tab(plugin), "plugins" | "tensors")
         {
             return Ok(());

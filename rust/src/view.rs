@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use rayon::ThreadPool;
 
-use crate::event::{self, Cell, Item, Media, Number, TextKind};
+use crate::event::{self, Cell, GraphKind, Item, Media, Number, TextKind};
 use crate::graph_proto;
 use crate::histogram::{self, Observation};
 use crate::mesh;
@@ -22,6 +22,7 @@ use crate::table::{self, Format};
 use crate::tensor;
 use crate::visual;
 use crate::{embedded_archive, embedded_native};
+use crate::{keras_graph, run_metadata};
 
 pub(crate) enum Content {
     Bytes(Vec<u8>),
@@ -443,6 +444,7 @@ fn index_shard(
     let mut malformed = 0;
     let name = part(shard.path.file_name().expect("event file name"));
     let digits = options.step_digits;
+    let profiles = OnceCell::new();
     record::scan(&source.file, source.len, |batch| {
         batch.decode(
             pool,
@@ -483,6 +485,24 @@ fn index_shard(
                                 &mut index.graphs
                             };
                             files.push(Span::payload(&source, &frame, data));
+                        }
+                        Item::GraphSummary { kind, tag, data } if supported_tag(tag) => {
+                            let dir = index.dir.dir("graphs".into()).tag(tag);
+                            let (native, graph_ext, graph, profile) = match kind {
+                                GraphKind::Keras => ("json", "conceptual.pb", keras_graph::conceptual(data), None),
+                                GraphKind::Run { graph, profile } => {
+                                    let renderer = profiles.get_or_init(run_metadata::Renderer::new);
+                                    let (graph, profile) = renderer.render(data, graph, profile);
+                                    ("run_metadata.pb", "pb", graph, profile)
+                                }
+                            };
+                            let span = Span::payload(&source, &frame, data);
+                            dir.store_file(format!("{}.{native}", stem()), Content::Span(span), true);
+                            for (ext, bytes) in [(graph_ext, graph), ("run_metadata.pbtxt", profile)] {
+                                if let Some(bytes) = bytes {
+                                    dir.store_file(format!("{}.{ext}", stem()), Content::Derived(source.clone(), bytes), true);
+                                }
+                            }
                         }
                         Item::Scalar { tag, value, dtype } if supported_tag(tag) => {
                             let row = Row {
