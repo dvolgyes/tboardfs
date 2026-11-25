@@ -123,6 +123,11 @@ fn render_json<'a>(
 
 fn write_json_string(output: &mut Vec<u8>, value: &str) -> io::Result<()> {
     output.push(b'"');
+    if !value.bytes().any(|byte| byte < 0x20 || matches!(byte, b'"' | b'\\')) {
+        output.extend_from_slice(value.as_bytes());
+        output.push(b'"');
+        return Ok(());
+    }
     for character in value.chars() {
         match character {
             '"' => output.extend_from_slice(b"\\\""),
@@ -159,7 +164,8 @@ fn write_number(output: &mut Vec<u8>, value: Number, json: bool) -> io::Result<(
 
 fn write_float(output: &mut Vec<u8>, value: f64, json: bool) -> io::Result<()> {
     if value.is_finite() {
-        return write!(output, "{value:?}");
+        output.extend_from_slice(ryu::Buffer::new().format_finite(value).as_bytes());
+        return Ok(());
     }
     output.extend_from_slice(match (json, value.is_nan(), value.is_sign_positive()) {
         (true, true, _) => b"null",
