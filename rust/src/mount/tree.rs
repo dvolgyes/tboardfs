@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -41,7 +40,7 @@ impl Folder {
 pub(super) enum Data {
     Dir(Folder),
     File(Content),
-    Physical(PathBuf, u64),
+    Physical(Ordinary),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,14 +66,14 @@ impl Node {
     pub(super) fn kind(&self) -> FileType {
         match self.data {
             Data::Dir(_) => FileType::Directory,
-            Data::File(_) | Data::Physical(_, _) => FileType::RegularFile,
+            Data::File(_) | Data::Physical(_) => FileType::RegularFile,
         }
     }
 
     pub(super) fn folder(&self) -> Result<&Folder, Errno> {
         match &self.data {
             Data::Dir(folder) => Ok(folder),
-            Data::File(_) | Data::Physical(_, _) => Err(Errno::ENOTDIR),
+            Data::File(_) | Data::Physical(_) => Err(Errno::ENOTDIR),
         }
     }
 }
@@ -121,7 +120,7 @@ impl Tree {
     pub(super) fn folder(&mut self, ino: INodeNo) -> &mut Folder {
         match &mut self.node(ino).data {
             Data::Dir(folder) => folder,
-            Data::File(_) | Data::Physical(_, _) => unreachable!(),
+            Data::File(_) | Data::Physical(_) => unreachable!(),
         }
     }
 
@@ -350,10 +349,7 @@ impl Tree {
     pub(super) fn publish_ordinary(&mut self, owner: INodeNo, files: &[Ordinary]) {
         let mut entries = self.replace(owner);
         entries.retain(|(_, ino)| {
-            if matches!(
-                self.get(*ino).expect("live entry").data,
-                Data::Physical(_, _)
-            ) {
+            if matches!(self.get(*ino).expect("live entry").data, Data::Physical(_)) {
                 self.detach(*ino);
                 false
             } else {
@@ -368,12 +364,7 @@ impl Tree {
             );
             self.local(owner).names.extend(mapping);
             let (name, index) = vacant(encoded, &entries);
-            let ino = self.push(
-                owner,
-                owner,
-                Data::Physical(file.path.clone(), file.len),
-                file.modified,
-            );
+            let ino = self.push(owner, owner, Data::Physical(file.clone()), file.modified);
             entries.insert(index, (name, ino));
         }
         if !self.local(owner).names.is_empty() {
@@ -563,6 +554,31 @@ mod tests {
     }
 
     #[test]
+    fn cloned_read_content_survives_inode_release() {
+        let mut tree = Tree::new(Local::new(PathBuf::new(), Instant::now()));
+        let ino = tree.push(
+            INodeNo::ROOT,
+            INodeNo::ROOT,
+            Data::File(Content::Bytes(Arc::new(b"open snapshot".to_vec()))),
+            UNIX_EPOCH,
+        );
+        tree.hold(ino);
+        tree.detach(ino);
+
+        let snapshot = match &tree.get(ino).unwrap().data {
+            Data::File(content) => content.clone(),
+            _ => unreachable!(),
+        };
+        tree.release(ino);
+
+        assert!(tree.get(ino).is_err());
+        match snapshot {
+            Content::Bytes(data) => assert_eq!(*data, b"open snapshot"),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
     fn source_aliases_reset_and_short_names_are_published() {
         let root = INodeNo::ROOT;
         let now = Instant::now();
@@ -631,7 +647,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &tree.get(physical).unwrap().data,
-            Data::Physical(path, 8) if path == &PathBuf::from("/source/catalog.json")
+            Data::Physical(file) if file.len == 8 && file.path == PathBuf::from("/source/catalog.json")
         ));
     }
 

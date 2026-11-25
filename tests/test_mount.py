@@ -336,6 +336,7 @@ def test_background_mount_returns_while_newest_log_is_blocked(tmp_path: Path) ->
 import sys
 import time
 from pathlib import Path
+from threading import current_thread
 
 from tboardfs import main
 from tboardfs.mount_index import _RunData
@@ -346,7 +347,7 @@ parse = _RunData.parse_event_file
 def gated(path, **kwargs):
     with trace.open("a") as handle:
         print(path.relative_to(source), file=handle)
-    if path.name.endswith(".newest"):
+    if current_thread().name == "tboardfs-index-warmup":
         deadline = time.monotonic() + 30
         while not proceed.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -377,11 +378,10 @@ main([str(source), str(mount)])
             time.sleep(0.01)
         assert trace.read_text().splitlines() == [str(events[2].relative_to(source))]
         assert (mountpoint / "older/scalars/loss.json").is_file()
-        proceed.touch()
         rows = json.loads((mountpoint / "group/run/scalars/loss.json").read_bytes())
         assert [row["step"] for row in rows] == [2, 3]
         assert trace.read_text().splitlines() == [
-            str(event.relative_to(source)) for event in (events[2], *events[:2])
+            str(events[i].relative_to(source)) for i in (2, 0, 2, 1)
         ]
     finally:
         proceed.touch()

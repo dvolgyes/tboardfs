@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use fuser::{Errno, INodeNo};
 use rayon::ThreadPool;
 
 use super::tree::Tree;
+use crate::disk_index::DiskIndex;
 use crate::name;
 use crate::source::{Discovered, Ordinary, Root, Shard};
 use crate::view::{self, Dir, LiveIndex};
@@ -23,6 +24,35 @@ pub(super) struct Indexer {
     pub options: view::Options,
     pub refresh: Refresh,
     pub preload: Option<Pending>,
+    pub disk_index: Option<DiskIndex>,
+    pub activity: Activity,
+}
+
+#[derive(Default)]
+pub(super) struct Activity {
+    state: Mutex<ActivityState>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct ActivityState {
+    foreground: usize,
+    stopped: bool,
+}
+
+struct Foreground<'a>(Option<&'a Activity>);
+
+impl Drop for Foreground<'_> {
+    fn drop(&mut self) {
+        let Some(activity) = self.0 else {
+            return;
+        };
+        let mut state = activity.state.lock().unwrap();
+        state.foreground -= 1;
+        if state.foreground == 0 {
+            activity.idle.notify_one();
+        }
+    }
 }
 
 pub(super) struct Pending {
@@ -60,21 +90,73 @@ impl Pending {
             Mutex::new(result)
         })
     }
+
+    fn take(&self, path: &Path, shards: &[Shard]) -> Option<(LiveIndex, Dir)> {
+        if self.path != path || self.shards != shards {
+            return None;
+        }
+        self.result.get()?.lock().unwrap().take()
+    }
 }
 
 impl Indexer {
-    pub(super) fn prefetch(&self) {
-        if let Some(preload) = &self.preload {
-            preload.load(self);
+    pub(super) fn activity(&self) -> impl Drop + '_ {
+        let active = self.disk_index.as_ref().map(|_| &self.activity);
+        if let Some(activity) = active {
+            activity.state.lock().unwrap().foreground += 1;
+        }
+        Foreground(active)
+    }
+
+    pub(super) fn stop(&self) {
+        self.activity.state.lock().unwrap().stopped = true;
+        self.activity.idle.notify_one();
+    }
+
+    fn checkpoint(&self) -> io::Result<()> {
+        let state = self.activity.state.lock().unwrap();
+        let state = self
+            .activity
+            .idle
+            .wait_while(state, |state| state.foreground != 0 && !state.stopped)
+            .unwrap();
+        if state.stopped {
+            Err(io::ErrorKind::Interrupted.into())
+        } else {
+            Ok(())
         }
     }
 
-    fn take(&self, path: &Path, shards: &[Shard]) -> Option<(LiveIndex, Dir)> {
-        let preload = self.preload.as_ref()?;
-        if preload.path != path || preload.shards != shards {
-            return None;
+    pub(super) fn prefetch(&self, shards: Vec<Shard>) {
+        let Some(cache) = &self.disk_index else {
+            if let Some(preload) = &self.preload {
+                preload.load(self);
+            }
+            return;
+        };
+        if shards.is_empty() || self.checkpoint().is_err() {
+            return;
         }
-        preload.load(self).lock().unwrap().take()
+        let pool = match rayon::ThreadPoolBuilder::new().num_threads(1).build() {
+            Ok(pool) => pool,
+            Err(err) => {
+                eprintln!("tboardfs-rust: creating prefetch pool: {err}");
+                return;
+            }
+        };
+        for shard in shards {
+            if self.checkpoint().is_err() {
+                break;
+            }
+            if let Err(err) =
+                view::warm_shard(&self.root, &shard, &pool, cache, || self.checkpoint())
+            {
+                if err.kind() == io::ErrorKind::Interrupted && self.checkpoint().is_err() {
+                    break;
+                }
+                eprintln!("tboardfs-rust: prefetch {}: {err}", shard.path.display());
+            }
+        }
     }
 }
 
@@ -84,9 +166,10 @@ pub(super) struct Local {
     pub(super) shortened: bool,
     pub(super) shortened_children: usize,
     pub(super) names: name::Map,
-    shards: Vec<Shard>,
+    shards: Arc<Vec<Shard>>,
     ordinary: Vec<Ordinary>,
     index: Option<Box<LiveIndex>>,
+    update_lock: Arc<Mutex<()>>,
     scanned: Instant,
     checked: Instant,
     dirty: bool,
@@ -107,9 +190,10 @@ impl Local {
             shortened: false,
             shortened_children: 0,
             names: name::Map::new(),
-            shards: Vec::new(),
+            shards: Arc::default(),
             ordinary: Vec::new(),
             index: None,
+            update_lock: Arc::default(),
             scanned: now,
             checked: now,
             dirty: false,
@@ -145,7 +229,7 @@ impl State {
         for (path, discovered) in runs {
             let ino = state.add(&path, now, passthrough);
             let local = state.tree.local(ino);
-            local.shards = discovered.events;
+            local.shards = Arc::new(discovered.events);
             local.ordinary = discovered.ordinary;
             local.ordinary_dirty = !local.ordinary.is_empty();
             local.dirty = true;
@@ -230,7 +314,7 @@ impl State {
                 for (path, discovered) in indexer.root.discover(child, passthrough)? {
                     let child = self.add(&path, now, passthrough);
                     let local = self.tree.local(child);
-                    local.shards = discovered.events;
+                    local.shards = Arc::new(discovered.events);
                     local.ordinary = discovered.ordinary;
                     local.ordinary_dirty = !local.ordinary.is_empty();
                     local.dirty = true;
@@ -240,9 +324,11 @@ impl State {
         let local = self.tree.local(ino);
         local.scanned = now;
         local.checked = now;
-        local.dirty |= local.shards != listing.events;
+        if *local.shards != listing.events {
+            local.shards = Arc::new(listing.events);
+            local.dirty = true;
+        }
         local.ordinary_dirty |= local.ordinary != listing.ordinary;
-        local.shards = listing.events;
         local.ordinary = listing.ordinary;
         Ok(true)
     }
@@ -259,82 +345,130 @@ impl State {
             .filter_map(Result::transpose)
             .collect::<io::Result<_>>()?;
         local.checked = now;
-        if local.shards != shards {
-            local.shards = shards;
+        if *local.shards != shards {
+            local.shards = Arc::new(shards);
             local.dirty = true;
         }
         Ok(true)
     }
 
-    fn refresh(
-        &mut self,
+    pub(super) fn touch(
+        state: &Mutex<State>,
         ino: INodeNo,
         indexer: &Indexer,
-        scanned: bool,
-        checked: bool,
-    ) -> io::Result<()> {
-        let local = self.tree.local(ino);
-        let check_sidecars = checked && local.index.as_deref().is_some_and(LiveIndex::has_sidecars);
-        if !local.dirty
-            && !local.ordinary_dirty
-            && (local.shards.is_empty() || !(scanned || check_sidecars))
-        {
-            return Ok(());
-        }
-        let dir = if local.shards.is_empty() {
-            local.index = None;
-            Some(Dir::default())
-        } else if let Some((index, dir)) = (!scanned)
-            .then(|| indexer.take(&local.path, &local.shards))
-            .flatten()
-        {
-            local.index = Some(Box::new(index));
-            Some(dir)
-        } else {
-            local.index.get_or_insert_with(Default::default).refresh(
-                &indexer.root,
-                &local.path,
-                &local.shards,
-                &indexer.pool,
-                &indexer.options,
-                scanned,
-            )?
-        };
-        local.dirty = false;
-        let publish_ordinary = std::mem::take(&mut local.ordinary_dirty)
-            || (dir.is_some() && !local.ordinary.is_empty());
-        if let Some(dir) = dir {
-            self.tree.publish(ino, dir);
-        }
-        if publish_ordinary {
-            let ordinary = std::mem::take(&mut self.tree.local(ino).ordinary);
-            self.tree.publish_ordinary(ino, &ordinary);
-            self.tree.local(ino).ordinary = ordinary;
-        }
-        Ok(())
-    }
-
-    pub(super) fn touch(&mut self, ino: INodeNo, indexer: &Indexer) -> Result<(), Errno> {
-        let owner = self.tree.visible(ino)?.owner;
-        let now = Instant::now();
-        self.update(owner, indexer, now).map_err(|err| {
-            eprintln!("tboardfs-rust: refreshing inode {}: {err}", owner.0);
-            Errno::EIO
-        })
-    }
-
-    fn update(&mut self, owner: INodeNo, indexer: &Indexer, now: Instant) -> io::Result<()> {
-        let parent = self.tree.node(owner).parent;
-        if parent != owner && self.due(owner, indexer, now) {
-            self.scan(parent, indexer, now)?;
-            if self.tree.visible(owner).is_err() {
+    ) -> Result<(), Errno> {
+        let _activity = indexer.activity();
+        loop {
+            let (owner, owner_lock) = {
+                let mut state = state.lock().unwrap();
+                let owner = state.tree.visible(ino)?.owner;
+                (owner, state.tree.local(owner).update_lock.clone())
+            };
+            let _local = owner_lock.lock().unwrap();
+            let work = (|| -> io::Result<Option<_>> {
+                let mut state = state.lock().unwrap();
+                if state.tree.visible(ino).map(|node| node.owner) != Ok(owner)
+                    || !Arc::ptr_eq(&owner_lock, &state.tree.local(owner).update_lock)
+                {
+                    return Ok(None);
+                }
+                let now = Instant::now();
+                let parent = state.tree.node(owner).parent;
+                if parent != owner && state.due(owner, indexer, now) {
+                    state.scan(parent, indexer, now)?;
+                    if state.tree.visible(ino).map(|node| node.owner) != Ok(owner) {
+                        return Ok(None);
+                    }
+                }
+                let scanned = state.scan(owner, indexer, now)?;
+                let checked = !scanned && state.restat(owner, indexer, now)?;
+                let local = state.tree.local(owner);
+                let check_sidecars =
+                    checked && local.index.as_deref().is_some_and(LiveIndex::has_sidecars);
+                if !local.dirty
+                    && !local.ordinary_dirty
+                    && (local.shards.is_empty() || !(scanned || check_sidecars))
+                {
+                    state.prune(owner);
+                    return Ok(None);
+                }
+                let path = local.path.clone();
+                let shards = local.shards.clone();
+                let ordinary_only = shards.is_empty();
+                let index = local
+                    .index
+                    .take()
+                    .filter(|_| !ordinary_only)
+                    .map(|index| *index);
+                Ok(Some((path, shards, index, scanned, ordinary_only)))
+            })()
+            .map_err(|err| {
+                eprintln!("tboardfs-rust: refreshing inode {}: {err}", owner.0);
+                Errno::EIO
+            })?;
+            let Some((path, shards, mut live_index, scanned, ordinary_only)) = work else {
                 return Ok(());
+            };
+            let result = if ordinary_only {
+                Ok(Some(Dir::default()))
+            } else if let Some((index, dir)) = indexer
+                .preload
+                .as_ref()
+                .and_then(|preload| (!scanned).then(|| preload.take(&path, &shards)).flatten())
+            {
+                live_index = Some(index);
+                Ok(Some(dir))
+            } else {
+                live_index
+                    .get_or_insert_with(Default::default)
+                    .refresh_cached(
+                        &indexer.root,
+                        &path,
+                        &shards,
+                        &indexer.pool,
+                        &indexer.options,
+                        scanned,
+                        indexer.disk_index.as_ref(),
+                    )
+            };
+            let mut state = state.lock().unwrap();
+            if state.tree.visible(ino).map(|node| node.owner) != Ok(owner) {
+                continue;
+            }
+            let local = state.tree.local(owner);
+            if !Arc::ptr_eq(&owner_lock, &local.update_lock) {
+                continue;
+            }
+            if local.path != path || !Arc::ptr_eq(&local.shards, &shards) {
+                continue;
+            }
+            match result {
+                Err(err) => {
+                    if let Some(index) = live_index {
+                        local.index = Some(Box::new(index));
+                    }
+                    eprintln!("tboardfs-rust: refreshing inode {}: {err}", owner.0);
+                    return Err(Errno::EIO);
+                }
+                Ok(dir) => {
+                    if let Some(index) = live_index {
+                        local.index = Some(Box::new(index));
+                    }
+                    local.dirty = false;
+                    let publish_ordinary = std::mem::take(&mut local.ordinary_dirty)
+                        || (dir.is_some() && !local.ordinary.is_empty());
+                    if let Some(dir) = dir {
+                        state.tree.publish(owner, dir);
+                    }
+                    if publish_ordinary {
+                        let ordinary = std::mem::take(&mut state.tree.local(owner).ordinary);
+                        state.tree.publish_ordinary(owner, &ordinary);
+                        state.tree.local(owner).ordinary = ordinary;
+                    }
+                    state.prune(owner);
+                    return Ok(());
+                }
             }
         }
-        let scanned = self.scan(owner, indexer, now)?;
-        let checked = !scanned && self.restat(owner, indexer, now)?;
-        self.refresh(owner, indexer, scanned, checked)?;
-        self.prune(owner);
-        Ok(())
     }
 }

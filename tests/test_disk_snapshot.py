@@ -63,9 +63,11 @@ def test_candidate_hash_skips_changed_sizes_and_missing_sources(
     opened = []
     original = EventSource.open
 
-    def record_open(path: Path, *, mountpoint: Path | None = None):
+    def record_open(
+        path: Path, *, mountpoint: Path | None = None, storage: Path | None = None
+    ):
         opened.append(path)
-        return original(path, mountpoint=mountpoint)
+        return original(path, mountpoint=mountpoint, storage=storage)
 
     monkeypatch.setattr(EventSource, "open", record_open)
     candidates = store.candidates(paths, 4)

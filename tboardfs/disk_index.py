@@ -1,7 +1,7 @@
 """Reuse complete file indexes only after validating the current source bytes."""
 
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from io import BufferedReader
@@ -36,20 +36,35 @@ class _Source:
     """Fence source reads with descriptor and mount-aware pathname checks."""
 
     mountpoint: Path | None
+    storage: Path
 
-    def __init__(self, mountpoint: Path | None) -> None:
+    def __init__(self, mountpoint: Path | None, storage: Path) -> None:
         self.mountpoint = mountpoint
+        self.storage = storage
+
+    def stat(self, path: Path) -> os.stat_result:
+        """Check a regular source outside the mount and cache directory."""
+        return EventSource.stat(path, mountpoint=self.mountpoint, storage=self.storage)
+
+    def open(self, path: Path) -> BinaryIO:
+        """Open a checked source outside the mount and cache directory."""
+        return EventSource.open(path, mountpoint=self.mountpoint, storage=self.storage)
 
     def matches(self, path: Path, handle: BinaryIO, expected: _Fingerprint) -> bool:
         """Require both the open file and the named source to match the snapshot."""
         return FileIdentity.fingerprint(os.fstat(handle.fileno())) == expected and (
-            FileIdentity.fingerprint(EventSource.stat(path, mountpoint=self.mountpoint))
-            == expected
+            FileIdentity.fingerprint(self.stat(path)) == expected
         )
 
-    def digest(self, path: Path, expected: _Fingerprint) -> bytes | None:
+    def digest(
+        self,
+        path: Path,
+        expected: _Fingerprint,
+        *,
+        checkpoint: Callable[[], bool] | None = None,
+    ) -> bytes | None:
         """Hash exactly the observed size; never chase a continuously growing tail."""
-        with EventSource.open(path, mountpoint=self.mountpoint) as handle:
+        with self.open(path) as handle:
             status = os.fstat(handle.fileno())
             if FileIdentity.fingerprint(status) != expected:
                 return None
@@ -58,6 +73,8 @@ class _Source:
             digest = xxhash.xxh3_128()
             stream = cast(BufferedReader, handle)
             while remaining:
+                if checkpoint is not None and not checkpoint():
+                    return None
                 size = stream.readinto(scratch[:remaining])
                 if not size:
                     return None
@@ -77,34 +94,52 @@ class DiskIndex:
     _policy: IndexPolicy | None
     _limit: int
 
+    @property
+    def usable(self) -> bool:
+        """Whether the captured cache policy still permits persistent reuse."""
+        return self._policy is not None and self._policy.unchanged()
+
     def __init__(self, directory: Path, *, limit: int, mountpoint: Path | None) -> None:
-        self._source = _Source(mountpoint)
+        self._source = _Source(mountpoint, directory)
         self._limit = limit
         self._catalog = CacheCatalog(directory, limit)
         self._policy = IndexPolicy.capture(mountpoint=mountpoint) if limit > 0 else None
 
-    def _candidate(self, path: Path) -> _IndexHit | None:
+    def _candidate(
+        self, path: Path, *, checkpoint: Callable[[], bool] | None = None
+    ) -> _IndexHit | None:
         policy = self._policy
         if policy is None:
             return None
         try:
-            status = EventSource.stat(path, mountpoint=self._source.mountpoint)
+            status = self._source.stat(path)
             record = self._catalog.find(path.absolute(), status.st_size, policy.id)
             if record is None:
                 return None
             expected = FileIdentity.fingerprint(status)
-            digest = self._source.digest(path, expected)
+            digest = self._source.digest(path, expected, checkpoint=checkpoint)
             if digest is not None:
                 return _IndexHit(path, expected, digest, record)
         except OSError:
             return None
         return None
 
-    def candidates(self, paths: Iterable[Path], workers: int) -> dict[Path, _IndexHit]:
-        """Check only cold sources in the active run, with bounded hash concurrency."""
+    def candidates(
+        self,
+        paths: Iterable[Path],
+        workers: int,
+        *,
+        checkpoint: Callable[[], bool] | None = None,
+    ) -> dict[Path, _IndexHit]:
+        """Check cold sources with bounded hash concurrency."""
         if self._policy is None or not self._policy.unchanged():
             return {}
         sources = list(paths)
+        if checkpoint is not None:
+            if len(sources) != 1:
+                raise ValueError("speculative cache checks accept one source")
+            hit = self._candidate(sources[0], checkpoint=checkpoint)
+            return {} if hit is None else {hit.path: hit}
         count = min(len(sources), workers, 4)
         if count < 2:
             return {hit.path: hit for path in sources if (hit := self._candidate(path))}
@@ -118,7 +153,7 @@ class DiskIndex:
         if hit.path != path or hit.digest != hit.record.digest or self._policy is None:
             return None
         try:
-            with EventSource.open(path, mountpoint=self._source.mountpoint) as source:
+            with self._source.open(path) as source:
                 if not self._source.matches(path, source, hit.fingerprint):
                     return None
                 body = self._catalog.read(hit.record)
@@ -138,7 +173,15 @@ class DiskIndex:
             logger.debug("persistent index unavailable for {}: {}", path, error)
         return None
 
-    def save(self, cache: EventFileCache, hit: _IndexHit | None) -> None:
+    def save(
+        self,
+        cache: EventFileCache,
+        hit: _IndexHit | None,
+        *,
+        speculative: bool = False,
+        checkpoint: Callable[[], bool] | None = None,
+        publish_guard: Callable[[], bool] | None = None,
+    ) -> None:
         """Publish only a complete index and digest from the same source generation."""
         policy = self._policy
         progress = cache.progress
@@ -160,20 +203,24 @@ class DiskIndex:
             digest = (
                 hit.digest
                 if hit is not None and hit.path == path and hit.fingerprint == expected
-                else self._source.digest(path, expected)
+                else self._source.digest(path, expected, checkpoint=checkpoint)
             )
             if digest is None:
                 return
             body = IndexCodec.encode(cache, limit=self._limit)
             if (
-                FileIdentity.fingerprint(
-                    EventSource.stat(path, mountpoint=self._source.mountpoint)
-                )
-                == expected
+                (checkpoint is None or checkpoint())
+                and (publish_guard is None or publish_guard())
+                and FileIdentity.fingerprint(self._source.stat(path)) == expected
                 and policy.unchanged()
             ):
                 self._catalog.put(
-                    path.absolute(), progress.last_checked_size, policy.id, digest, body
+                    path.absolute(),
+                    progress.last_checked_size,
+                    policy.id,
+                    digest,
+                    body,
+                    only_if_missing=speculative,
                 )
         except (OSError, ValueError) as error:
             logger.debug("could not save persistent index for {}: {}", path, error)

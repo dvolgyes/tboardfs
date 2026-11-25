@@ -7,15 +7,20 @@ from errno import ENOENT, ENOTDIR
 from importlib.resources import files
 from pathlib import Path
 from stat import S_IFDIR, S_IFMT, S_IFREG, S_ISREG
-from threading import Event
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 
 import mfusepy
 import pytest
+from test_incremental_parse import _frame
 from test_open_handles import LOSS, _append
+from test_payload_spans import _PNG as PNG
+from test_tf2_summaries import _images
 
 from tboardfs.constants import DEFAULT_SOURCE_CHECK_SECONDS
 from tboardfs.file_attributes import _FileAttributes
+from tboardfs.index_catalog import CacheCatalog
+from tboardfs.index_policy import IndexPolicy
 from tboardfs.mount_binding import MountBinding
 from tboardfs.mount_index import _RunData
 from tboardfs.mounted import MountedTensorBoardFS
@@ -237,12 +242,16 @@ def test_mount_init_returns_while_newest_event_is_parsing(
     release_parser = Event()
     warmup_finished = Event()
     parsed: list[Path] = []
+    foreground: list[Path] = []
     parse = _RunData.parse_event_file
 
     def gated_parse(path: Path, **kwargs: object):
-        parsed.append(path)
-        entered_parser.set()
-        assert release_parser.wait(5)
+        if current_thread().name == "tboardfs-index-warmup":
+            parsed.append(path)
+            entered_parser.set()
+            assert release_parser.wait(5)
+        else:
+            foreground.append(path)
         return parse(path, **kwargs)
 
     monkeypatch.setattr(_RunData, "parse_event_file", staticmethod(gated_parse))
@@ -283,7 +292,10 @@ def test_mount_init_returns_while_newest_event_is_parsing(
         assert ready.is_set()
         assert custom_init == ["/"]
         assert entered_parser.wait(2)
+        rows = json.loads(fs.read("/group/run/scalars/loss.json", 4096, 0))
+        assert [(row["step"], row["wall_time"]) for row in rows] == [(2, 102.0)]
         assert parsed == [newest]
+        assert newest in foreground
         assert warmup_finished.is_set() is False
     finally:
         release_parser.set()
@@ -293,7 +305,7 @@ def test_mount_init_returns_while_newest_event_is_parsing(
     assert [(row["step"], row["wall_time"]) for row in rows] == [(2, 102.0)]
     rows = json.loads(fs.read("/scalars/loss.json", 4096, 0))
     assert [row["step"] for row in rows] == [1]
-    assert parsed == [newest, older]
+    assert parsed == [newest]
 
 
 def test_mount_does_not_start_warmup_when_operations_init_fails(
@@ -324,3 +336,214 @@ def test_mount_does_not_start_warmup_when_operations_init_fails(
 
     assert raised.value is failure
     assert warmups == []
+
+
+def test_disk_warmup_sweeps_globally_while_foreground_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "runs"
+    storage = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(storage))
+    newest = source / "z" / "events.out.tfevents.newest"
+    first_tie = source / "a" / "events.out.tfevents.first"
+    second_tie = source / "b" / "events.out.tfevents.second"
+    older = source / "older" / "events.out.tfevents.older"
+    foreground = source / "read" / "events.out.tfevents.read"
+    ordered = [newest, first_tie, second_tie, older, foreground]
+    for path, mtime in zip(ordered, [4, 3, 3, 2, 1], strict=True):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(_frame(_images(1, PNG)))
+        os.utime(path, ns=(mtime, mtime))
+
+    catalog = CacheCatalog(storage / "tboardfs" / "indexes-v1", 1 << 20)
+    policy = IndexPolicy.capture()
+    assert policy is not None
+    entered, release, finished = Event(), Event(), Event()
+    parsed: list[Path] = []
+    completed: list[Path] = []
+    expected: list[bytes] = []
+    parse = _RunData.parse_event_file
+
+    def record(path: Path):
+        return catalog.find(path, path.stat().st_size, policy.id)
+
+    def gated_parse(path: Path, **kwargs: object):
+        if current_thread().name == "tboardfs-index-warmup":
+            if parsed and record(parsed[-1]) is not None:
+                completed.append(parsed[-1])
+            parsed.append(path)
+            if path == newest:
+                entered.set()
+                assert release.wait(10)
+        return parse(path, **kwargs)
+
+    fs = MountedTensorBoardFS(source, disk_index=True, index_workers=1)
+    warm = fs._warm_index
+
+    def finish_warmup() -> None:
+        try:
+            warm()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(_RunData, "parse_event_file", staticmethod(gated_parse))
+    monkeypatch.setattr(fs, "_warm_index", finish_warmup)
+    fs._start_index_warmup()
+    reader = Thread(
+        target=lambda: expected.append(fs.read("/read/images/img/000001.png", 4096, 0)),
+        daemon=True,
+    )
+    try:
+        assert entered.wait(5)
+        reader.start()
+        reader.join(5)
+        assert expected == [PNG]
+        assert not finished.is_set()
+        foreground_record = record(foreground)
+        assert foreground_record is not None
+        assert record(newest) is None
+    finally:
+        release.set()
+
+    assert finished.wait(5)
+    assert parsed == ordered[:-1]
+    assert completed == ordered[:-2]
+    assert all(record(path) is not None for path in ordered)
+    assert record(foreground) == foreground_record
+    assert fs.read("/z/images/img/000001.png", 4096, 0) == PNG
+
+
+def test_disk_warmup_uses_exact_inherited_metadata_and_preserves_foreground(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    storage = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(storage))
+    definition = source / "events.out.tfevents.1"
+    dependent = source / "events.out.tfevents.2"
+    definition.write_bytes(_frame(_images(1, PNG)))
+    value = _images(2, PNG)
+    value.summary.value[0].ClearField("metadata")
+    dependent.write_bytes(_frame(value))
+    os.utime(definition, ns=(1, 1))
+    os.utime(dependent, ns=(2, 2))
+
+    fs = MountedTensorBoardFS(source, disk_index=True, index_workers=1)
+    entered, release, finished = Event(), Event(), Event()
+    parsed_initial: list[dict[str, dict[str, object]]] = []
+    parse = _RunData.parse_event_file
+    disk = fs._state.index.disk
+    assert disk is not None
+    save = disk.save
+
+    def gated_parse(path: Path, **kwargs: object):
+        cache = parse(path, **kwargs)
+        if current_thread().name == "tboardfs-index-warmup" and path == dependent:
+            parsed_initial.append(kwargs["initial_metadata"])  # type: ignore[arg-type]
+            entered.set()
+            assert release.wait(10)
+        return cache
+
+    def gated_save(cache, hit, **kwargs: object) -> None:
+        if kwargs.get("speculative"):
+            entered.set()
+            assert release.wait(10)
+        save(cache, hit, **kwargs)
+
+    warm = fs._warm_index
+
+    def finish_warmup() -> None:
+        try:
+            warm()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(_RunData, "parse_event_file", staticmethod(gated_parse))
+    monkeypatch.setattr(disk, "save", gated_save)
+    monkeypatch.setattr(fs, "_warm_index", finish_warmup)
+    fs._start_index_warmup()
+    try:
+        assert entered.wait(5)
+        assert fs.read("/images/img/000002.png", 4096, 0) == PNG
+        expected_metadata = _RunData.parse_metadata(
+            definition, {}, fs._state.index, checkpoint=lambda: True
+        )
+        assert parsed_initial == [expected_metadata]
+    finally:
+        release.set()
+
+    assert finished.wait(5)
+    hit = disk.candidates([dependent], 1).get(dependent)
+    assert hit is not None
+    assert disk.load(hit, dependent, {}) is None
+    cached = disk.load(hit, dependent, expected_metadata)
+    assert cached is not None
+    assert cached.progress.initial_metadata == expected_metadata
+    assert fs.read("/images/img/000002.png", 4096, 0) == PNG
+
+
+def test_disk_warmup_skips_shards_after_corrupt_metadata_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    storage = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(storage))
+    corrupt = source / "events.out.tfevents.1"
+    dependent = source / "events.out.tfevents.2"
+    corrupt.write_bytes(b"\x01\x02")
+    dependent.write_bytes(_frame(_images(2, PNG)))
+    os.utime(corrupt, ns=(1, 1))
+    os.utime(dependent, ns=(2, 2))
+    fs = MountedTensorBoardFS(source, disk_index=True, index_workers=1)
+    finished = Event()
+    warm = fs._warm_index
+
+    def finish_warmup() -> None:
+        try:
+            warm()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(fs, "_warm_index", finish_warmup)
+    fs._start_index_warmup()
+    assert finished.wait(5)
+    catalog = CacheCatalog(storage / "tboardfs" / "indexes-v1", 1 << 20)
+    policy = IndexPolicy.capture()
+    assert policy is not None
+    assert catalog.find(dependent, dependent.stat().st_size, policy.id) is None
+
+
+def test_unmount_does_not_wait_for_a_blocked_warmup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event = tmp_path / "events.out.tfevents"
+    _append(event, 1)
+    fs = MountedTensorBoardFS(tmp_path)
+    entered, release, finished, destroyed = Event(), Event(), Event(), Event()
+    parse = _RunData.parse_event_file
+
+    def gated_parse(path: Path, **kwargs: object):
+        entered.set()
+        assert release.wait(10)
+        return parse(path, **kwargs)
+
+    warm = fs._warm_index
+
+    def finish_warmup() -> None:
+        try:
+            warm()
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(_RunData, "parse_event_file", staticmethod(gated_parse))
+    monkeypatch.setattr(fs, "_warm_index", finish_warmup)
+    fs._start_index_warmup()
+    assert entered.wait(5)
+    Thread(target=lambda: (fs.destroy("/"), destroyed.set()), daemon=True).start()
+    try:
+        assert destroyed.wait(1)
+    finally:
+        release.set()
+    assert finished.wait(5)

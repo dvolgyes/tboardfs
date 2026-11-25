@@ -219,9 +219,23 @@ class CacheCatalog:
         policy: str,
         digest: bytes,
         body: bytes,
+        *,
+        only_if_missing: bool = False,
     ) -> None:
-        name = f"index-{uuid.uuid4().hex}.idx"
+        key = (os.fsencode(path), size, policy)
+        if only_if_missing:
+            if connection.execute(
+                "SELECT 1 FROM entries WHERE path = ? AND size = ? AND policy = ?",
+                key,
+            ).fetchone():
+                return
+            used = connection.execute(
+                "SELECT COALESCE(SUM(length), 0) FROM entries"
+            ).fetchone()[0]
+            if used + len(body) > self._limit:
+                return
         now = time.time()
+        name = f"index-{uuid.uuid4().hex}.idx"
         connection.execute(
             "INSERT OR REPLACE INTO entries VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
@@ -235,7 +249,8 @@ class CacheCatalog:
                 now,
             ),
         )
-        _Metadata.trim(connection, self._limit, now)
+        if not only_if_missing:
+            _Metadata.trim(connection, self._limit, now)
         connection.commit()
         image = connection.serialize()
         if len(image) > _METADATA_LIMIT:
@@ -254,13 +269,22 @@ class CacheCatalog:
         policy: str,
         digest: bytes,
         body: bytes,
+        *,
+        only_if_missing: bool = False,
     ) -> None:
         with closing(sqlite3.connect(":memory:")) as connection:
             _Metadata.configure(connection)
             _Metadata.load(directory, connection)
             try:
                 self._save_entry(
-                    directory, connection, path, size, policy, digest, body
+                    directory,
+                    connection,
+                    path,
+                    size,
+                    policy,
+                    digest,
+                    body,
+                    only_if_missing=only_if_missing,
                 )
             except sqlite3.DatabaseError as error:
                 if _Metadata.is_damage(error):
@@ -282,7 +306,14 @@ class CacheCatalog:
             self._save_entry(directory, connection, path, size, policy, digest, body)
 
     def put(
-        self, path: Path, size: int, policy: str, digest: bytes, body: bytes
+        self,
+        path: Path,
+        size: int,
+        policy: str,
+        digest: bytes,
+        body: bytes,
+        *,
+        only_if_missing: bool = False,
     ) -> None:
         """Publish one record, evicting expired and over-budget payloads."""
         if (
@@ -294,7 +325,15 @@ class CacheCatalog:
         try:
             with IndexCacheFiles.directory(self._directory, create=True) as directory:
                 if self._lock_writer(directory):
-                    self._save(directory, path, size, policy, digest, body)
+                    self._save(
+                        directory,
+                        path,
+                        size,
+                        policy,
+                        digest,
+                        body,
+                        only_if_missing=only_if_missing,
+                    )
         except _ERRORS:
             return
 
@@ -319,8 +358,18 @@ class CacheCatalog:
         policy: str,
         digest: bytes,
         body: bytes,
+        *,
+        only_if_missing: bool = False,
     ) -> None:
         try:
-            self._store(directory, path, size, policy, digest, body)
+            self._store(
+                directory,
+                path,
+                size,
+                policy,
+                digest,
+                body,
+                only_if_missing=only_if_missing,
+            )
         except (FileNotFoundError, _CorruptCatalog):
             self._initialize(directory, path, size, policy, digest, body)

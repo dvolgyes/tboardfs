@@ -11,6 +11,7 @@ use crate::text::Strings;
 #[path = "tensor_fallback.rs"]
 mod fallback;
 
+pub(crate) mod cache;
 mod control;
 
 pub(crate) use control::Control;

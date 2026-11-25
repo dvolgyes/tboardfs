@@ -75,7 +75,7 @@ pub(crate) struct Listing {
     pub ordinary: Vec<Ordinary>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Ordinary {
     pub path: PathBuf,
     pub dev: u64,
@@ -110,6 +110,10 @@ impl Root {
 
     pub fn mounted(&self, mountpoint: &Path) -> io::Result<()> {
         self.resolver.mounted(mountpoint)
+    }
+
+    pub(crate) fn exclude(&mut self, directory: &File) -> io::Result<()> {
+        self.resolver.exclude(directory)
     }
 
     fn handle(&self, path: &Path) -> io::Result<Option<File>> {
@@ -198,6 +202,9 @@ impl Root {
         follow: bool,
         ordinary: bool,
     ) -> io::Result<Listing> {
+        if self.resolver.excludes(identity) {
+            return Err(Errno::XDEV.into());
+        }
         let mut listing = Listing {
             identity,
             ..Listing::default()
@@ -237,6 +244,9 @@ impl Root {
                 continue;
             };
             let meta = handle.metadata()?;
+            if self.resolver.excludes((meta.dev(), meta.ino())) {
+                continue;
+            }
             if ordinary && !event && kind != FileType::Symlink && meta.is_file() {
                 listing.ordinary.push(Ordinary {
                     path: child.clone(),
@@ -334,8 +344,11 @@ impl Root {
         Ok((handle, meta))
     }
 
-    pub fn open_ordinary(&self, path: &Path) -> io::Result<File> {
-        let (handle, _) = self.pin_ordinary(path)?;
+    pub fn open_ordinary(&self, file: &Ordinary) -> io::Result<File> {
+        let (handle, meta) = self.pin_ordinary(&file.path)?;
+        if (meta.dev(), meta.ino()) != (file.dev, file.ino) {
+            return Err(stale());
+        }
         File::open(fd_path(&handle))
     }
 
@@ -427,6 +440,32 @@ impl Source {
 
     pub(crate) fn mtime(&self) -> (i64, i64) {
         self.stamp.mtime
+    }
+
+    pub(crate) fn key(&self) -> [u8; 16] {
+        let stamp = &self.stamp;
+        let mut hash = xxhash_rust::xxh3::Xxh3::new();
+        for value in [
+            stamp.dev,
+            stamp.ino,
+            stamp.size,
+            stamp.mtime.0 as u64,
+            stamp.mtime.1 as u64,
+            stamp.ctime.0 as u64,
+            stamp.ctime.1 as u64,
+        ] {
+            hash.update(&value.to_le_bytes());
+        }
+        if let Some(time) = stamp.birth {
+            let (sign, age) = match time.duration_since(SystemTime::UNIX_EPOCH) {
+                Ok(age) => (1, age),
+                Err(err) => (2, err.duration()),
+            };
+            hash.update(&[sign]);
+            hash.update(&age.as_secs().to_le_bytes());
+            hash.update(&age.subsec_nanos().to_le_bytes());
+        }
+        hash.digest128().to_le_bytes()
     }
 
     pub fn check(&self) -> io::Result<()> {

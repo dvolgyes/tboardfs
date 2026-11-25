@@ -1,7 +1,7 @@
 import os
 import struct
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, cast
@@ -124,6 +124,7 @@ class _ParseState:
     clock: _ClockDependencies | None = None
     deferred_tensor_content: list[tuple[int, int, int, int]] | None = None
     retain_tensor_extents: bool = False
+    checkpoint: Callable[[], bool] | None = None
 
 
 class _EventIndexer:
@@ -139,6 +140,8 @@ class _EventIndexer:
         initial_metadata: dict[str, dict[str, Any]] | None = None,
         mountpoint: Path | None = None,
         retain_tensor_extents: bool = False,
+        checkpoint: Callable[[], bool] | None = None,
+        storage: Path | None = None,
     ) -> EventFileCache:
         """Index a validated prefix and appended frames on one descriptor.
 
@@ -146,7 +149,7 @@ class _EventIndexer:
         """
         buffering = SCAN_BUFFER if base_cache is None else -1
         with EventSource.open(
-            path, mountpoint=mountpoint, buffering=buffering
+            path, mountpoint=mountpoint, storage=storage, buffering=buffering
         ) as handle:
             status = os.fstat(handle.fileno())
             if base_cache is not None and (
@@ -171,6 +174,7 @@ class _EventIndexer:
                 state=_ParseState(
                     retain_tensor_extents=retain_tensor_extents,
                     media=_MediaIndex(defer_frames=not retain_tensor_extents),
+                    checkpoint=checkpoint,
                 ),
             )
 
@@ -252,6 +256,7 @@ class _EventIndexer:
                     state=_ParseState(
                         retain_tensor_extents=state.retain_tensor_extents,
                         media=_MediaIndex(defer_frames=state.media.defer_frames),
+                        checkpoint=state.checkpoint,
                     ),
                 )
             if error.corrupt:
@@ -286,8 +291,11 @@ class _EventIndexer:
         progress = cache.progress
         provenance = progress.provenance
         token = _diagnostic_provenance.set(provenance)
+        checkpoint = state.checkpoint
         try:
             for record in _iter_tfrecords(handle):
+                if checkpoint is not None and not checkpoint():
+                    raise InterruptedError("speculative event indexing stopped")
                 progress.processed_pos = record.record_offset + record.total_size
                 progress.frames.append(progress.processed_pos, record.payload_crc)
                 try:

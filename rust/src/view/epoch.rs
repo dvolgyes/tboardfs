@@ -75,7 +75,7 @@ fn visit<'a>(
                     id,
                     path,
                     name,
-                    share(&mut file.content),
+                    file.content.clone(),
                     file.modified_ns,
                 ),
                 Projection::Step(step) => {
@@ -85,7 +85,7 @@ fn visit<'a>(
                             id,
                             path,
                             name,
-                            share(&mut file.content),
+                            file.content.clone(),
                             file.modified_ns,
                         );
                     }
@@ -143,15 +143,4 @@ fn insert_file(dir: &mut Dir, path: &[&str], name: &str, content: Content, modif
         None => dir.dir((*part).into()),
     };
     insert_file(child, rest, name, content, modified_ns);
-}
-
-fn share(content: &mut Content) -> Content {
-    match content {
-        Content::Npy(_) => {
-            let data = Arc::new(std::mem::replace(content, Content::Static(&[])));
-            *content = Content::Shared(data.clone());
-            Content::Shared(data)
-        }
-        _ => content.clone(),
-    }
 }

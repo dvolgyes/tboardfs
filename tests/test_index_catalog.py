@@ -305,3 +305,25 @@ def test_contended_writer_does_not_wait_for_lock_release(tmp_path: Path) -> None
             os.close(fd)
     catalog.put(source, 123, "policy", _DIGEST, b"index")
     assert catalog.find(source, 123, "policy") is not None
+
+
+def test_speculative_put_keeps_newest_entries_with_finite_budget(
+    tmp_path: Path,
+) -> None:
+    catalog = CacheCatalog(tmp_path / "cache", 12)
+    newest, middle, oldest = (
+        tmp_path / "newest",
+        tmp_path / "middle",
+        tmp_path / "oldest",
+    )
+    catalog.put(newest, 1, "policy", _DIGEST, b"newest", only_if_missing=True)
+    catalog.put(middle, 1, "policy", _DIGEST, b"middle", only_if_missing=True)
+
+    catalog.put(oldest, 1, "policy", _DIGEST, b"oldest", only_if_missing=True)
+    newest_record = catalog.find(newest, 1, "policy")
+    middle_record = catalog.find(middle, 1, "policy")
+    assert newest_record is not None
+    assert middle_record is not None
+    assert catalog.find(oldest, 1, "policy") is None
+    assert catalog.read(newest_record) == b"newest"
+    assert catalog.read(middle_record) == b"middle"

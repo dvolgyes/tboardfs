@@ -1,6 +1,7 @@
 mod live;
 mod tree;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -21,16 +22,17 @@ pub(crate) use live::Refresh;
 use live::{Indexer, Pending, State};
 use tree::{Data, Node};
 
+use crate::disk_index::DiskIndex;
 use crate::source::Root;
 use crate::view::{self, Content, Npy, NpyBody, Span};
 
 const TTL: Duration = Duration::from_secs(60);
+const FUSE_THREADS: usize = if cfg!(target_os = "linux") { 4 } else { 1 };
 
 struct Mount {
     state: Mutex<State>,
     indexer: Arc<Indexer>,
     ttl: Duration,
-    read_buf: Mutex<Vec<u8>>,
     ordinary_handles: Mutex<HashMap<u64, Arc<File>>>,
     next_ordinary: AtomicU64,
     uid: u32,
@@ -38,10 +40,6 @@ struct Mount {
 }
 
 impl Mount {
-    fn touch(&self, state: &mut State, ino: INodeNo) -> Result<(), Errno> {
-        state.touch(ino, &self.indexer)
-    }
-
     fn entry_ttl(&self, node: &Node) -> Duration {
         match &node.data {
             Data::Dir(dir) if dir.local.as_deref().is_some_and(live::Local::cold) => Duration::ZERO,
@@ -53,7 +51,7 @@ impl Mount {
         let (size, perm, nlink) = match &node.data {
             Data::Dir(_) => (0, 0o555, 2),
             Data::File(content) => (content.len(), 0o444, 1),
-            Data::Physical(_, size) => (*size, 0o444, 1),
+            Data::Physical(file) => (file.len, 0o444, 1),
         };
         FileAttr {
             ino,
@@ -109,7 +107,6 @@ impl Mount {
     }
 
     fn read_span(
-        &self,
         ino: INodeNo,
         span: &Span,
         offset: u64,
@@ -117,19 +114,19 @@ impl Mount {
         prefix: &[u8],
         reply: ReplyData,
     ) {
-        let mut buffer = self.read_buf.lock().unwrap();
-        let output = read_space(&mut buffer, size);
-        output[..prefix.len()].copy_from_slice(prefix);
-        match span
-            .source
-            .read(&mut output[prefix.len()..], span.offset + offset)
-        {
-            Ok(()) => reply.data(output),
-            Err(err) => read_error(ino, err, reply),
-        }
+        with_read_space(size, |output| {
+            output[..prefix.len()].copy_from_slice(prefix);
+            match span
+                .source
+                .read(&mut output[prefix.len()..], span.offset + offset)
+            {
+                Ok(()) => reply.data(output),
+                Err(err) => read_error(ino, err, reply),
+            }
+        });
     }
 
-    fn read_npy(&self, ino: INodeNo, file: &Npy, offset: usize, size: usize, reply: ReplyData) {
+    fn read_npy(ino: INodeNo, file: &Npy, offset: usize, size: usize, reply: ReplyData) {
         let tail = offset.saturating_sub(file.header.len());
         let prefix = file.header.get(offset..).unwrap_or_default();
         let prefix = &prefix[..prefix.len().min(size)];
@@ -138,7 +135,7 @@ impl Mount {
                 Ok(()) => reply.data(prefix),
                 Err(err) => read_error(ino, err, reply),
             },
-            NpyBody::Span(span) => self.read_span(ino, span, tail as u64, size, prefix, reply),
+            NpyBody::Span(span) => Self::read_span(ino, span, tail as u64, size, prefix, reply),
             NpyBody::Bytes(data) => {
                 let data = &data[tail..][..size - prefix.len()];
                 if prefix.is_empty() {
@@ -146,22 +143,27 @@ impl Mount {
                 } else if data.is_empty() {
                     reply.data(prefix);
                 } else {
-                    let mut buffer = self.read_buf.lock().unwrap();
-                    let output = read_space(&mut buffer, size);
-                    output[..prefix.len()].copy_from_slice(prefix);
-                    output[prefix.len()..].copy_from_slice(data);
-                    reply.data(output);
+                    with_read_space(size, |output| {
+                        output[..prefix.len()].copy_from_slice(prefix);
+                        output[prefix.len()..].copy_from_slice(data);
+                        reply.data(output);
+                    });
                 }
             }
         }
     }
 }
 
-fn read_space(buffer: &mut Vec<u8>, size: usize) -> &mut [u8] {
-    if buffer.len() < size {
-        buffer.resize(size, 0);
+fn with_read_space(size: usize, read: impl FnOnce(&mut [u8])) {
+    thread_local! {
+        static READ_BUFFER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
-    &mut buffer[..size]
+    READ_BUFFER.with_borrow_mut(|buffer| {
+        if buffer.len() < size {
+            buffer.resize(size, 0);
+        }
+        read(&mut buffer[..size]);
+    });
 }
 
 fn read_error(ino: INodeNo, err: io::Error, reply: ReplyData) {
@@ -176,8 +178,9 @@ impl Filesystem for Mount {
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let result = State::touch(&self.state, parent, &self.indexer);
         let mut state = self.state.lock().unwrap();
-        let result = self.touch(&mut state, parent).and_then(|()| {
+        let result = result.and_then(|()| {
             let node = state.tree.visible(parent)?;
             let ino = match name.as_encoded_bytes() {
                 b"." => parent,
@@ -214,10 +217,9 @@ impl Filesystem for Mount {
             }
             return;
         }
-        let mut state = self.state.lock().unwrap();
-        let result = self
-            .touch(&mut state, ino)
-            .and_then(|()| state.tree.visible(ino));
+        let result = State::touch(&self.state, ino, &self.indexer);
+        let state = self.state.lock().unwrap();
+        let result = result.and_then(|()| state.tree.visible(ino));
         match result {
             Ok(node) => reply.attr(&self.entry_ttl(node), &self.attr(ino, node)),
             Err(err) => reply.error(err),
@@ -225,8 +227,9 @@ impl Filesystem for Mount {
     }
 
     fn opendir(&self, _: &Request, ino: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        let result = State::touch(&self.state, ino, &self.indexer);
         let mut state = self.state.lock().unwrap();
-        match self.touch(&mut state, ino).and_then(|()| {
+        match result.and_then(|()| {
             state.tree.visible(ino)?;
             state.tree.opendir(ino)
         }) {
@@ -290,19 +293,19 @@ impl Filesystem for Mount {
         if flags.acc_mode() != OpenAccMode::O_RDONLY {
             return reply.error(Errno::EROFS);
         }
-        let path = {
+        let physical = {
             let mut state = self.state.lock().unwrap();
-            let path = match state.tree.visible(ino).map(|node| &node.data) {
-                Ok(Data::Physical(path, _)) => Some(path.clone()),
+            let physical = match state.tree.visible(ino).map(|node| &node.data) {
+                Ok(Data::Physical(file)) => Some(file.clone()),
                 Ok(Data::Dir(_)) => return reply.error(Errno::EISDIR),
                 Ok(Data::File(_)) => None,
                 Err(err) => return reply.error(err),
             };
             state.tree.hold(ino);
-            path
+            physical
         };
-        let handle = if let Some(path) = path {
-            match self.indexer.root.open_ordinary(&path) {
+        let handle = if let Some(file) = physical {
+            match self.indexer.root.open_ordinary(&file) {
                 Ok(file) => {
                     let handle = self.next_ordinary.fetch_add(1, Ordering::Relaxed);
                     self.ordinary_handles
@@ -350,40 +353,41 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let state = self.state.lock().unwrap();
-        let node = match state.tree.get(ino) {
-            Ok(node) => node,
-            Err(err) => return reply.error(err),
+        let _activity = self.indexer.activity();
+        let content = {
+            let state = self.state.lock().unwrap();
+            state.tree.get(ino).and_then(|node| match &node.data {
+                Data::File(content) => Ok(Some(content.clone())),
+                Data::Physical(_) => Ok(None),
+                Data::Dir(_) => Err(Errno::EISDIR),
+            })
         };
-        if matches!(node.data, Data::Physical(_, _)) {
-            drop(state);
-            let file = match self
-                .ordinary_handles
-                .lock()
-                .unwrap()
-                .get(&handle.0)
-                .cloned()
-            {
-                Some(file) => file,
-                None => return reply.error(Errno::EIO),
-            };
-            let mut buffer = self.read_buf.lock().unwrap();
-            let output = read_space(&mut buffer, size as usize);
-            return match file.read_at(output, offset) {
-                Ok(count) => reply.data(&output[..count]),
-                Err(err) => read_error(ino, err, reply),
-            };
-        }
-        let content = match &node.data {
-            Data::File(content) => content,
-            Data::Dir(_) => return reply.error(Errno::EISDIR),
-            Data::Physical(_, _) => unreachable!(),
+        let content = match content {
+            Ok(Some(content)) => content,
+            Ok(None) => {
+                let file = self
+                    .ordinary_handles
+                    .lock()
+                    .unwrap()
+                    .get(&handle.0)
+                    .cloned();
+                let Some(file) = file else {
+                    return reply.error(Errno::EIO);
+                };
+                return with_read_space(size as usize, |output| {
+                    match file.read_at(output, offset) {
+                        Ok(count) => reply.data(&output[..count]),
+                        Err(err) => read_error(ino, err, reply),
+                    }
+                });
+            }
+            Err(err) => return reply.error(err),
         };
         let size = content.len().saturating_sub(offset).min(size.into()) as usize;
         if size == 0 {
             return reply.data(&[]);
         }
-        match content.base() {
+        match &content {
             Content::Bytes(data) => reply.data(&data[offset as usize..][..size]),
             Content::Static(data) => reply.data(&data[offset as usize..][..size]),
             Content::Derived(source, data) => {
@@ -392,9 +396,8 @@ impl Filesystem for Mount {
                 }
                 reply.data(&data[offset as usize..][..size]);
             }
-            Content::Span(span) => self.read_span(ino, span, offset, size, &[], reply),
-            Content::Npy(file) => self.read_npy(ino, file, offset as usize, size, reply),
-            Content::Shared(_) => unreachable!("resolved content"),
+            Content::Span(span) => Self::read_span(ino, span, offset, size, &[], reply),
+            Content::Npy(file) => Self::read_npy(ino, file, offset as usize, size, reply),
         }
     }
 }
@@ -406,12 +409,24 @@ pub(crate) fn mount(
     options: view::Options,
     refresh: Refresh,
     passthrough: bool,
+    disk_index: Option<DiskIndex>,
 ) -> io::Result<()> {
     let runs = root.discover(Path::new(""), passthrough)?;
-    let newest = runs
-        .iter()
-        .max_by_key(|(_, discovered)| discovered.events.iter().map(|shard| shard.modified).max())
-        .map(|(path, discovered)| (path.clone(), discovered.events.clone()));
+    let mut queue = Vec::new();
+    let preload = if disk_index.is_some() {
+        queue.extend(runs.values().flat_map(|run| run.events.iter().cloned()));
+        queue.sort_unstable_by(|a, b| {
+            b.modified
+                .cmp(&a.modified)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        None
+    } else {
+        runs.iter()
+            .filter(|(_, run)| !run.events.is_empty())
+            .max_by_key(|(_, run)| run.events.iter().map(|shard| shard.modified).max())
+            .map(|(path, run)| Pending::new(path.clone(), run.events.clone()))
+    };
     let ttl = TTL.min(refresh.check).min(refresh.scan.unwrap_or(TTL));
     let state = State::new(runs, Instant::now(), passthrough);
     let indexer = Arc::new(Indexer {
@@ -422,19 +437,21 @@ pub(crate) fn mount(
             .map_err(io::Error::other)?,
         options,
         refresh,
-        preload: newest.map(|(path, shards)| Pending::new(path, shards)),
+        preload,
+        disk_index,
+        activity: Default::default(),
     });
     let fs = Mount {
         state: Mutex::new(state),
         indexer: indexer.clone(),
         ttl,
-        read_buf: Mutex::new(Vec::new()),
         ordinary_handles: Mutex::new(HashMap::new()),
         next_ordinary: AtomicU64::new(1 << 63),
         uid: rustix::process::geteuid().as_raw(),
         gid: rustix::process::getegid().as_raw(),
     };
     let mut options = Config::default();
+    options.n_threads = Some(FUSE_THREADS);
     options.mount_options = vec![
         MountOption::FSName("tboardfs-rust".into()),
         MountOption::RO,
@@ -445,10 +462,13 @@ pub(crate) fn mount(
     ];
     let session = fuser::Session::new(fs, mountpoint, &options)?;
     indexer.root.mounted(mountpoint)?;
-    if indexer.preload.is_some() {
+    if indexer.preload.is_some() || !queue.is_empty() {
+        let worker = indexer.clone();
         std::thread::Builder::new()
             .name("tboardfs-prefetch".into())
-            .spawn(move || indexer.prefetch())?;
+            .spawn(move || worker.prefetch(queue))?;
     }
-    session.run()
+    let result = session.run();
+    indexer.stop();
+    result
 }

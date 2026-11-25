@@ -121,8 +121,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
   reports and raw TFRecord paths use the Unix epoch.
 - Virtual paths escape reserved characters and shorten long names. The mount lists the original names in
   `.tboardfs-names.json`. A source folder gets a `~2` suffix only when its name conflicts with an existing entry.
-- The mount starts indexing the newest run in a background thread and uses four parser workers by default
-  (`--index-workers N`).
+- Without a disk index, the mount starts indexing the newest run in the background with up to four parser workers by
+  default (`--index-workers N`).
 - Every directory that directly contains event files exposes `llms.txt` and `catalog.json`. Runs with a visible epoch
   view also expose `epochs.json` and `epochs.tsv`.
 - The mount exposes HParams YAML, profile and projector files, and direct Open3D `.msgpack` assets when available.
@@ -136,13 +136,22 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - The mount resumes an append after validating the last complete frame. An incomplete tail does not hide the validated
   prefix. A corrupt frame stops that shard at the last valid frame and produces a diagnostic.
 - Use source and mount paths whose parent directories cannot be changed by untrusted users.
-- The prototype requires Linux 5.6 or later and does not provide a disk index or `tboardfs-file`.
+- The prototype requires Linux 5.6 or later and does not provide `tboardfs-file`.
 
 On kernels that support `READDIRPLUS`, the Rust mount returns directory names and file attributes together.
 
 This reduces lookup requests during recursive reads but can slow listings that only need names.
 
-The mount reuses one buffer for event-log span reads without changing the source file checks.
+Four FUSE workers serve requests concurrently, with at most one refresh per run and no tree lock during file reads.
+
+- `--disk-index` starts one background index sweep in descending logfile modification time, with foreground work taking
+  priority between batches.
+- The Rust cache at `$XDG_CACHE_HOME/tboardfs-rust/index-v1` or `~/.cache/tboardfs-rust/index-v1` is private to the user
+  and separate from the Python cache.
+- `--disk-index-size-mb N` sets the published index budget, 2048 MiB by default, with additional temporary space for one
+  pending index.
+- The mount reuses cached event projections for unchanged logs, still verifies source frames, and parses records that
+  are not represented in the cache.
 
 The mount formats shared scalar values once for JSON and TSV while preserving each format's representation of missing
 and nonfinite values.
@@ -185,11 +194,14 @@ Recognized sidecars can appear both at their source paths and under the generate
 To include raw frames alongside typed files, mount with `tboardfs --raw SOURCE MOUNTPOINT` or
 `tboardfs -r SOURCE MOUNTPOINT`.
 
-A background thread finds the event file with the latest modification time under SOURCE and starts indexing that file.
+Without `--disk-index`, a background thread starts indexing only the newest event file, and the mount indexes other
+files when you access their runs.
 
-Mount startup does not wait for this index to finish.
+With `--disk-index`, one background thread builds reusable indexes in descending logfile modification time, with
+foreground file requests taking priority at indexing checkpoints. Mount startup does not wait for the sweep.
 
-The mount indexes other event files when you access their run's contents.
+For runs split across several shards, the worker derives the same inherited metadata as foreground indexing before it
+saves the index.
 
 | Option | Default | Meaning |
 | -- | -- | -- |

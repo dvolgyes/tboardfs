@@ -1,4 +1,5 @@
 mod custom_scalars;
+mod disk_index;
 mod embedded_archive;
 mod embedded_native;
 mod event;
@@ -66,6 +67,19 @@ struct Args {
     mountpoint: PathBuf,
     #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
     index_workers: u8,
+    #[arg(
+        long,
+        help = "Build and reuse verified event indexes in the disk cache"
+    )]
+    disk_index: bool,
+    #[arg(
+        long,
+        default_value_t = 2048,
+        requires = "disk_index",
+        value_parser = clap::value_parser!(u64).range(1..=17_592_186_044_415),
+        help = "Disk budget for persistent indexes in MiB"
+    )]
+    disk_index_size_mb: u64,
     #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=20))]
     step_digits: u8,
     #[arg(short, long, help = "Include exact TFRecord frames under raw/")]
@@ -144,7 +158,18 @@ fn run(args: Args) -> io::Result<()> {
             "mount point must be empty",
         ));
     }
-    let root = source::Root::new(&source, &mountpoint)?;
+    let mut root = source::Root::new(&source, &mountpoint)?;
+    let disk_index = if args.disk_index {
+        let cache = disk_index::DiskIndex::open(
+            &source,
+            &mountpoint,
+            args.disk_index_size_mb * (1024 * 1024),
+        )?;
+        root.exclude(cache.directory())?;
+        Some(cache)
+    } else {
+        None
+    };
     let mut scalars = args.scalar_format.0;
     if scalars.is_empty() {
         scalars.extend([Format::Json, Format::Tsv]);
@@ -172,6 +197,7 @@ fn run(args: Args) -> io::Result<()> {
         options,
         refresh,
         !args.no_passthrough,
+        disk_index,
     )
 }
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use rayon::ThreadPool;
 
+use crate::disk_index::{DiskIndex, Reader};
 use crate::event::{self, Cell, GraphKind, Item, Media, Number, TextKind};
 use crate::graph_proto;
 use crate::histogram::{self, Observation};
@@ -38,26 +39,17 @@ pub(crate) enum Content {
     Derived(Arc<Source>, Arc<Vec<u8>>),
     Static(&'static [u8]),
     Span(Span),
-    Npy(Box<Npy>),
-    Shared(Arc<Content>),
+    Npy(Arc<Npy>),
 }
 
 impl Content {
-    pub fn base(&self) -> &Self {
-        match self {
-            Self::Shared(content) => content,
-            _ => self,
-        }
-    }
-
     pub fn len(&self) -> u64 {
-        match self.base() {
+        match self {
             Self::Bytes(data) => data.len() as u64,
             Self::Derived(_, data) => data.len() as u64,
             Self::Static(data) => data.len() as u64,
             Self::Span(span) => span.len,
             Self::Npy(file) => file.header.len() as u64 + file.body.len(),
-            Self::Shared(_) => unreachable!("resolved content"),
         }
     }
 }
@@ -538,13 +530,12 @@ fn rebind_source(index: &mut Index, old: &Arc<Source>, new: &Arc<Source>) {
         match content {
             Content::Span(span) if Arc::ptr_eq(&span.source, old) => span.source = new.clone(),
             Content::Derived(source, _) if Arc::ptr_eq(source, old) => *source = new.clone(),
-            Content::Npy(file) => match &mut file.body {
-                NpyBody::Span(span) if Arc::ptr_eq(&span.source, old) => span.source = new.clone(),
-                _ => {}
-            },
-            Content::Shared(content) => {
-                if let Some(content) = Arc::get_mut(content) {
-                    bind(content, old, new);
+            Content::Npy(file) => {
+                if matches!(&file.body, NpyBody::Span(span) if Arc::ptr_eq(&span.source, old)) {
+                    let NpyBody::Span(span) = &mut Arc::make_mut(file).body else {
+                        unreachable!("matched NPY span")
+                    };
+                    span.source = new.clone();
                 }
             }
             _ => {}
@@ -600,6 +591,19 @@ impl LiveIndex {
         pool: &ThreadPool,
         options: &Options,
         discover: bool,
+    ) -> io::Result<Option<Dir>> {
+        self.refresh_cached(root, path, shards, pool, options, discover, None)
+    }
+
+    pub(crate) fn refresh_cached(
+        &mut self,
+        root: &Root,
+        path: &Path,
+        shards: &[Shard],
+        pool: &ThreadPool,
+        options: &Options,
+        discover: bool,
+        cache: Option<&DiskIndex>,
     ) -> io::Result<Option<Dir>> {
         if shards.windows(2).any(|pair| pair[0].path >= pair[1].path) {
             return Err(io::Error::new(
@@ -689,9 +693,14 @@ impl LiveIndex {
                 checkpoint,
                 first,
             };
-            index_shard(&mut saved, ordinal, pool, options, &mut index, start).map_err(|err| {
-                io::Error::new(err.kind(), format!("{}: {err}", shard.path.display()))
-            })?;
+            let cached = cache
+                .filter(|_| start == 0)
+                .and_then(|cache| cache.load(&saved.source).unwrap_or_else(|err| {
+                    eprintln!("tboardfs-rust: reading disk index for {}: {err}", shard.path.display());
+                    None
+                }));
+            index_shard(&mut saved, ordinal, pool, options, &mut index, start, cached)
+                .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", shard.path.display())))?;
             if ordinal < state.len() {
                 state[ordinal] = saved;
             } else {
@@ -921,6 +930,49 @@ fn write_graphs(dir: &mut Dir, graphs: Graphs, meta: Graphs) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn warm_shard(
+    root: &Root,
+    shard: &Shard,
+    pool: &ThreadPool,
+    cache: &DiskIndex,
+    mut checkpoint: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    checkpoint()?;
+    let source = root.source(shard)?;
+    if matches!(cache.load(&source), Ok(Some(_))) {
+        return Ok(());
+    }
+    let Some(mut writer) = cache.write(&source)? else {
+        return Ok(());
+    };
+    let mut bytes = Vec::new();
+    let result = record::scan_with_checkpoint(&source.file, 0, source.len, &mut checkpoint, |batch| {
+        batch.decode(
+            pool,
+            |frame| {
+                let event = event::decode(frame.data).ok();
+                Ok((frame, event))
+            },
+            |(frame, event)| {
+                if let Some(event) = event {
+                    event::cache::encode(frame.data, &event, &mut bytes);
+                } else {
+                    bytes.clear();
+                }
+                writer.record(frame.offset, frame.data.len(), frame.crc(), &bytes)
+            },
+        )
+    });
+    match result {
+        Ok(()) => {
+            checkpoint()?;
+            writer.finish(&source)
+        }
+        Err(err) if record::is_tail(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn index_shard(
     live: &mut LiveShard,
     shard_id: usize,
@@ -928,6 +980,7 @@ fn index_shard(
     options: &Options,
     index: &mut Index,
     start: u64,
+    mut cached: Option<Reader>,
 ) -> io::Result<()> {
     let LiveShard {
         shard,
@@ -945,13 +998,7 @@ fn index_shard(
     let digits = options.step_digits;
     let profiles = OnceCell::new();
     let scan = record::scan_from(&source.file, start, source.len, |batch| {
-        batch.decode(
-            pool,
-            |frame| {
-                let event = event::decode(frame.data).ok();
-                Ok((frame, event))
-            },
-            |(frame, event)| {
+        let mut consume = |(frame, event): (record::Frame<'_>, Option<event::Event<'_>>)| {
                 *checkpoint = Some(frame.checkpoint());
                 if let Some(name) = &name {
                     index.dir.dir("raw".into()).dir(name.clone()).file(
@@ -1143,7 +1190,7 @@ fn index_shard(
                             }
                             dir.step_file(
                                 format!("{}.npy", stem()),
-                                Content::Npy(Box::new(Npy { header: Arc::new(header), body })),
+                                Content::Npy(Arc::new(Npy { header: Arc::new(header), body })),
                                 true,
                                 step,
                                 time,
@@ -1205,8 +1252,30 @@ fn index_shard(
                     }
                 }
                 Ok(())
-            },
-        )
+        };
+        if cached.is_some() {
+            batch.replay(|frame| {
+                let entry = cached.as_mut().map(|reader| {
+                    reader.read(frame.offset, frame.data.len(), frame.crc())
+                });
+                let event = match entry {
+                    Some(Ok(Some(bytes))) => event::cache::decode(frame.data, bytes)
+                        .or_else(|| event::decode(frame.data).ok()),
+                    Some(Err(err)) => {
+                        eprintln!("tboardfs-rust: ignoring disk index for {}: {err}", shard.path.display());
+                        cached = None;
+                        event::decode(frame.data).ok()
+                    }
+                    _ => event::decode(frame.data).ok(),
+                };
+                consume((frame, event))
+            })
+        } else {
+            batch.decode(pool, |frame| {
+                let event = event::decode(frame.data).ok();
+                Ok((frame, event))
+            }, consume)
+        }
     });
     if let Err(err) = scan {
         if !record::is_tail(&err) {

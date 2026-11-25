@@ -14,6 +14,7 @@ pub(super) struct Resolver {
     absolute: File,
     covered: (u64, u64),
     covered_mount: u64,
+    excluded: Option<(u64, u64)>,
     mounted: OnceLock<Mount>,
 }
 
@@ -39,8 +40,19 @@ impl Resolver {
             absolute: pin_dir(Path::new("/"))?,
             covered: (meta.dev(), meta.ino()),
             covered_mount: mount_id(&covered)?,
+            excluded: None,
             mounted: OnceLock::new(),
         })
+    }
+
+    pub(super) fn exclude(&mut self, directory: &File) -> io::Result<()> {
+        let meta = directory.metadata()?;
+        self.excluded = Some((meta.dev(), meta.ino()));
+        Ok(())
+    }
+
+    pub(super) fn excludes(&self, identity: (u64, u64)) -> bool {
+        self.excluded == Some(identity)
     }
 
     pub(super) fn mounted(&self, mountpoint: &Path) -> io::Result<()> {
@@ -121,7 +133,8 @@ impl Resolver {
             None
         };
         let meta = file.metadata()?;
-        if (meta.dev(), meta.ino()) == self.covered {
+        let identity = (meta.dev(), meta.ino());
+        if identity == self.covered || self.excludes(identity) {
             return Err(Errno::XDEV.into());
         }
         Ok(Entry {
@@ -277,6 +290,35 @@ mod tests {
             let err = resolver.open(&root, Path::new(path), true).unwrap_err();
             assert_eq!(err.raw_os_error(), Some(errno.raw_os_error()), "{path}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn skips_excluded_storage_and_rejects_replaced_passthrough() -> io::Result<()> {
+        let fixture = Fixture::new()?;
+        let source = fixture.0.join("source");
+        let mount = fixture.0.join("mount");
+        let cache = source.join("cache");
+        std::fs::create_dir_all(&cache)?;
+        std::fs::create_dir(&mount)?;
+        std::fs::write(cache.join("payload"), b"private")?;
+        symlink("cache", source.join("alias"))?;
+        std::fs::write(source.join("ordinary"), b"before")?;
+        let mut root = super::super::Root::new(&source, &mount)?;
+        root.exclude(&pin_dir(&cache)?)?;
+        let runs = root.discover(Path::new(""), true)?;
+        assert_eq!(runs.len(), 1);
+        let files = &runs[Path::new("")].ordinary;
+        assert_eq!(files.len(), 1);
+        let file = &files[0];
+        assert_eq!(file.path, Path::new("ordinary"));
+        let mut handle = root.open_ordinary(file)?;
+        std::fs::rename(source.join("ordinary"), source.join("previous"))?;
+        std::fs::write(source.join("ordinary"), b"after")?;
+        assert!(root.open_ordinary(file).is_err());
+        let mut data = String::new();
+        std::io::Read::read_to_string(&mut handle, &mut data)?;
+        assert_eq!(data, "before");
         Ok(())
     }
 }

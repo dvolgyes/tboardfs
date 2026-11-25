@@ -2,12 +2,14 @@
 
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from importlib import import_module
 from pathlib import Path
 from stat import S_ISREG
+from threading import Condition, Event
 from typing import Any, TypedDict
 
 from loguru import logger
@@ -17,8 +19,11 @@ from tboardfs.constants import DEFAULT_INDEX_WORKERS, DEFAULT_SOURCE_CHECK_SECON
 from tboardfs.disk_index import DiskIndex, _IndexHit
 from tboardfs.event_source import EventSource
 from tboardfs.file_status import FileIdentity
-from tboardfs.indexer import _EventIndexer
+from tboardfs.indexer import _MALFORMED_RECORD_ERRORS, _EventIndexer
 from tboardfs.model import EventFileCache, RunCache
+from tboardfs.proto_schema import _ProtoParser
+from tboardfs.tensor_summary import TAGGED_RUN_METADATA
+from tboardfs.tfrecord import _iter_tfrecords
 
 _DEFAULT_DISK_INDEX_SIZE_MB = 2048
 
@@ -64,19 +69,60 @@ class MountIndexKeywords(TypedDict, total=False):
     source_check_seconds: float
 
 
+class _ParsePriority:
+    """Pause speculative parsing at record boundaries for foreground work."""
+
+    _condition: Condition
+    _foreground: int
+    _stopping: bool
+
+    def __init__(self) -> None:
+        self._condition = Condition()
+        self._foreground = 0
+        self._stopping = False
+
+    @contextmanager
+    def foreground(self) -> Iterator[None]:
+        """Give foreground parsing and reads priority over speculative work."""
+        with self._condition:
+            self._foreground += 1
+            self._condition.notify_all()
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._foreground -= 1
+                self._condition.notify_all()
+
+    def speculative_checkpoint(self, *, stop: Event | None = None) -> bool:
+        """Wait while foreground work is active, unless shutdown was requested."""
+        with self._condition:
+            while self._foreground and not self._stopping:
+                if stop is not None and stop.is_set():
+                    return False
+                self._condition.wait(0.05)
+            return not self._stopping and not (stop is not None and stop.is_set())
+
+    def stop(self) -> None:
+        """Wake speculative work so it exits without waiting for parsing."""
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
+
+
 @dataclass(slots=True)
 class _WarmIndexSlot:
-    """Hand one in-flight or completed warm index to the ordered refresh."""
+    """Share only a completed speculative cache with its matching refresh."""
 
     pending: tuple[Path, Future[EventFileCache | None]] | None = None
 
-    def take(self, path: Path) -> Future[EventFileCache | None] | None:
-        """Consume the pending index only from the matching source's refresh."""
+    def take(self, path: Path) -> EventFileCache | None:
+        """Consume a finished cache without waiting for speculative work."""
         pending = self.pending
-        if pending is None or pending[0] != path:
+        if pending is None or pending[0] != path or not pending[1].done():
             return None
         self.pending = None
-        return pending[1]
+        return pending[1].result()
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +135,7 @@ class _IndexOptions:
     disk: DiskIndex | None = None
     storage: Path | None = None
     source_check_seconds: float = DEFAULT_SOURCE_CHECK_SECONDS
+    priority: _ParsePriority = field(default_factory=_ParsePriority, compare=False)
     warmup: _WarmIndexSlot = field(default_factory=_WarmIndexSlot, compare=False)
 
     @classmethod
@@ -291,10 +338,10 @@ class _RunData:
         log: Callable[[str, object], None] | None,
         hit: _IndexHit | None,
     ) -> EventFileCache:
-        pending = options.warmup.take(path)
-        warmed = pending.result() if pending is not None and not metadata else None
+        warmed = options.warmup.take(path)
         if warmed is not None and (
-            warmed.progress.checked_status != FileIdentity.fingerprint(stat(path))
+            warmed.progress.initial_metadata != metadata
+            or warmed.progress.checked_status != FileIdentity.fingerprint(stat(path))
         ):
             warmed = None
         return _RunData._update_source(
@@ -309,27 +356,113 @@ class _RunData:
         )
 
     @staticmethod
-    def warm(path: Path, options: _IndexOptions, *, log: bool) -> None:
-        """Index one source speculatively, without publishing it to a run."""
-        pending: Future[EventFileCache | None] = Future()
-        options.warmup.pending = (path, pending)
-        cache = None
+    def parse_metadata(
+        path: Path,
+        initial_metadata: dict[str, dict[str, Any]],
+        options: _IndexOptions,
+        *,
+        checkpoint: Callable[[], bool],
+    ) -> dict[str, dict[str, Any]]:
+        """Read only carry metadata needed to establish the next shard."""
+        metadata = dict(initial_metadata)
+        with EventSource.open(
+            path, mountpoint=options.mountpoint, storage=options.storage
+        ) as handle:
+            status = os.fstat(handle.fileno())
+            for record in _iter_tfrecords(handle):
+                if not checkpoint():
+                    raise InterruptedError("speculative metadata scan stopped")
+                try:
+                    message = _ProtoParser.event(record.payload)
+                    kind = message.WhichOneof("what")
+                    if kind == "summary":
+                        for value in message.summary.value:
+                            if value.HasField("metadata") and value.metadata.HasField(
+                                "plugin_data"
+                            ):
+                                plugin_data = value.metadata.plugin_data
+                                metadata[value.tag] = {
+                                    "plugin_name": plugin_data.plugin_name,
+                                    "plugin_content": plugin_data.content,
+                                }
+                    elif kind == "tagged_run_metadata":
+                        metadata[message.tagged_run_metadata.tag] = {
+                            "plugin_name": TAGGED_RUN_METADATA,
+                            "plugin_content": b"",
+                        }
+                except _MALFORMED_RECORD_ERRORS:
+                    continue
+            if FileIdentity.fingerprint(
+                os.fstat(handle.fileno())
+            ) != FileIdentity.fingerprint(status) or FileIdentity.fingerprint(
+                EventSource.stat(
+                    path, mountpoint=options.mountpoint, storage=options.storage
+                )
+            ) != FileIdentity.fingerprint(status):
+                raise OSError(f"event file changed during metadata scan: {path}")
+        return metadata
+
+    @staticmethod
+    def warm(
+        path: Path,
+        options: _IndexOptions,
+        *,
+        log: bool,
+        stop: Event | None = None,
+        initial_metadata: dict[str, dict[str, Any]] | None = None,
+        publish_pending: bool = False,
+        validate_context: Callable[[], bool] | None = None,
+    ) -> None:
+        """Index one source speculatively without publishing it to a run."""
+        pending: Future[EventFileCache | None] | None = None
+        if publish_pending:
+            pending = Future()
+            options.warmup.pending = (path, pending)
+        checkpoint: Callable[[], bool] = lambda: (
+            options.priority.speculative_checkpoint(stop=stop)
+        )
+        cache: EventFileCache | None = None
+        hit: _IndexHit | None = None
+        metadata = initial_metadata if initial_metadata is not None else {}
         try:
-            if options.disk is not None:
-                hit = options.disk.candidates([path], 1).get(path)
+            if checkpoint() and options.disk is not None:
+                hits = options.disk.candidates([path], 1, checkpoint=checkpoint)
+                hit = hits.get(path)
                 if hit is not None:
-                    cache = options.disk.load(hit, path, {})
-            if cache is None:
+                    cache = options.disk.load(hit, path, metadata)
+            if cache is None and checkpoint():
                 if log:
                     logger.info("parsing {}", path)
                 cache = _RunData.parse_event_file(
-                    path, old=None, initial_metadata={}, options=options, force=False
+                    path,
+                    old=None,
+                    initial_metadata=metadata,
+                    options=options,
+                    force=False,
+                    checkpoint=checkpoint,
                 )
-        except OSError as error:
-            if not isinstance(error, FileNotFoundError):
+
+            if (
+                cache is not None
+                and checkpoint()
+                and (validate_context is None or validate_context())
+                and options.disk is not None
+                and cache.progress.provenance.cacheable
+                and cache.progress.processed_pos == cache.progress.last_checked_size
+            ):
+                options.disk.save(
+                    cache,
+                    hit,
+                    speculative=True,
+                    checkpoint=checkpoint,
+                    publish_guard=validate_context,
+                )
+        except (OSError, InterruptedError) as error:
+            if not isinstance(error, InterruptedError | FileNotFoundError):
                 logger.warning("cannot warm event file {}: {}", path, error)
         finally:
-            pending.set_result(cache)
+            if pending is not None:
+                pending.set_result(cache)
 
     @staticmethod
     def _update_source(
@@ -376,10 +509,12 @@ class _RunData:
         initial_metadata: dict[str, dict[str, Any]],
         options: _IndexOptions,
         force: bool,
+        checkpoint: Callable[[], bool] | None = None,
     ) -> EventFileCache:
         """Select the complete cold parser, with the live serial parser as fallback."""
         if (
-            old is None
+            checkpoint is None
+            and old is None
             and options.workers > 1
             and EventSource.stat(path, mountpoint=options.mountpoint).st_size
             >= options.parallel_min_bytes
@@ -399,5 +534,7 @@ class _RunData:
             base_cache=None if force else old,
             initial_metadata=initial_metadata,
             mountpoint=options.mountpoint,
+            storage=options.storage,
             retain_tensor_extents=old is None and options.disk is not None,
+            checkpoint=checkpoint,
         )

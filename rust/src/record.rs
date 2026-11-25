@@ -19,6 +19,10 @@ pub(crate) struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    pub(crate) fn crc(&self) -> u32 {
+        self.expected_crc
+    }
+
     pub(crate) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             offset: self.offset,
@@ -88,6 +92,16 @@ pub(crate) struct Batch<'a> {
 }
 
 impl<'a> Batch<'a> {
+    pub(crate) fn replay(
+        self,
+        mut consume: impl FnMut(Frame<'a>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for frame in self.frames {
+            consume(frame.validate(self.data)?)?;
+        }
+        Ok(())
+    }
+
     /// Bound the input behind queued decode results, with one exception for a large frame.
     pub(crate) fn decode<T: Send>(
         self,
@@ -244,6 +258,16 @@ pub(crate) fn scan_from(
     file: &File,
     start: u64,
     len: u64,
+    consume: impl FnMut(Batch<'_>) -> io::Result<()>,
+) -> io::Result<()> {
+    scan_with_checkpoint(file, start, len, || Ok(()), consume)
+}
+
+pub(crate) fn scan_with_checkpoint(
+    file: &File,
+    start: u64,
+    len: u64,
+    mut checkpoint: impl FnMut() -> io::Result<()>,
     mut consume: impl FnMut(Batch<'_>) -> io::Result<()>,
 ) -> io::Result<()> {
     let Some(remaining) = len.checked_sub(start) else {
@@ -263,6 +287,7 @@ pub(crate) fn scan_from(
     let mut data = Vec::new();
     let mut frames = Vec::new();
     while offset < len {
+        checkpoint()?;
         let start = offset;
         let mut used = 0;
         let mut framing = Ok(());
