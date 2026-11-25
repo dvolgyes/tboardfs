@@ -7,7 +7,11 @@ from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
-from tboardfs.constants import DEFAULT_HISTOGRAM_FORMATS, DEFAULT_SCALAR_FORMATS
+from tboardfs.constants import (
+    DEFAULT_EPOCH_BREAKDOWN,
+    DEFAULT_HISTOGRAM_FORMATS,
+    DEFAULT_SCALAR_FORMATS,
+)
 from tboardfs.export_formats import FormatList, _ExportFormats
 from tboardfs.filesystem import TensorBoardFS
 from tboardfs.host_publish import OutputPublisher, _OutputConflictError
@@ -74,7 +78,7 @@ class SingleEventTree:
         scalar_format: FormatList = DEFAULT_SCALAR_FORMATS,
         histogram_format: FormatList = DEFAULT_HISTOGRAM_FORMATS,
         pr_curve_npy: bool = False,
-        epoch_breakdown: bool = False,
+        epoch_breakdown: bool = DEFAULT_EPOCH_BREAKDOWN,
     ) -> None:
         source_path = Path(source)
         if source_path.is_dir():

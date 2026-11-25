@@ -3,7 +3,7 @@
 from functools import partial
 from typing import Any
 
-from tboardfs.constants import FIXED_TABS
+from tboardfs.constants import DEFAULT_EPOCH_BREAKDOWN, FIXED_TABS
 from tboardfs.epoch_breakdown import _EpochBreakdown
 from tboardfs.epochs import _Epochs
 from tboardfs.export_formats import _ExportFormats
@@ -35,7 +35,7 @@ class RunTree:
         step_digits: int,
         *,
         raw: bool = True,
-        epoch_breakdown: bool = False,
+        epoch_breakdown: bool = DEFAULT_EPOCH_BREAKDOWN,
     ) -> dict[str, Any]:
         """Build a complete run tree, including sidecars when present."""
         run_node = _DirectoryNode()
@@ -237,7 +237,7 @@ class _Projection:
         step_digits: int,
         *,
         raw: bool,
-        epoch_breakdown: bool = False,
+        epoch_breakdown: bool,
     ) -> _Epochs:
         """Populate a run directory and return its marker resolver."""
         caches = _Projection.sorted_file_caches(run)

@@ -3,6 +3,7 @@
 import click
 
 from tboardfs.constants import (
+    DEFAULT_EPOCH_BREAKDOWN,
     DEFAULT_HISTOGRAM_FORMATS,
     DEFAULT_SCALAR_FORMATS,
     LOG_LEVELS,
@@ -56,9 +57,10 @@ PR_CURVE_NPY = click.option(
     help="Add NPY files for PR curves. JSON and TSV are always available.",
 )
 EPOCH_BREAKDOWN = click.option(
-    "-E",
-    "--epoch-breakdown",
-    is_flag=True,
+    "--epoch-breakdown/--no-epoch-breakdown",
+    "-E/-e",
+    default=None,
+    show_default="on" if DEFAULT_EPOCH_BREAKDOWN else "off",
     help="Group eligible step files and scalar rows by recorded epoch markers.",
 )
 LOGLEVEL = click.option(

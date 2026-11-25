@@ -71,10 +71,8 @@ def _text_rows(
     ]
 
 
-def test_default_mount_exports_scoped_epochs_in_canonical_tables(
-    scoped_log: Path,
-) -> None:
-    fs = TensorBoardFS(scoped_log)
+def test_mount_opt_out_preserves_canonical_epochs(scoped_log: Path) -> None:
+    fs = TensorBoardFS(scoped_log, epoch_breakdown=False)
     expected = [
         (0, None, 10, 100, 0),
         (2, 2, 20, 102, 2),
@@ -91,7 +89,7 @@ def test_default_mount_exports_scoped_epochs_in_canonical_tables(
 
 
 def test_epoch_first_mount_filters_tables_and_media(scoped_log: Path) -> None:
-    fs = TensorBoardFS(scoped_log, epoch_breakdown=True)
+    fs = TensorBoardFS(scoped_log)
     assert set(fs.readdir(EPOCHS)) == {".", "..", "epoch-2", "epoch-5", "epoch-8"}
     assert _json_rows(fs, EPOCHS + "/epoch-2" + LOSS) == [(2, 2, 20, 102, 2)]
     train = EPOCHS + "/epoch-5" + LOSS
@@ -125,13 +123,18 @@ def test_epoch_first_tables_respect_scalar_formats(scoped_log: Path) -> None:
 
 
 @pytest.mark.parametrize("epoch_breakdown", [False, True])
+@pytest.mark.parametrize("initial_epoch", [None, 5])
 def test_appended_marker_moves_existing_rows_and_media(
-    tmp_path: Path, epoch_breakdown: bool
+    tmp_path: Path, epoch_breakdown: bool, initial_epoch: int | None
 ) -> None:
     source = tmp_path / "events.out.tfevents.0"
     source.write_bytes(
         _scalar(3, "train/loss", 30, 100)
-        + _scalar(3, "train/epoch", 5, 101)
+        + (
+            _scalar(3, "train/epoch", initial_epoch, 101)
+            if initial_epoch is not None
+            else b""
+        )
         + _scalar(4, "train/loss", 40, 102)
         + _image(3)
     )
@@ -141,15 +144,17 @@ def test_appended_marker_moves_existing_rows_and_media(
         refresh_age_seconds=0,
         source_check_seconds=0,
     )
-    before = [(3, 5, 30, 100, 0), (4, 5, 40, 102, 2)]
+    before = [(3, initial_epoch, 30, 100, 0), (4, initial_epoch, 40, 102, 2)]
     after = [(3, 8, 30, 100, 0), (4, 8, 40, 102, 2)]
     old = EPOCHS + "/epoch-5"
     new = EPOCHS + "/epoch-8"
     assert _json_rows(fs, LOSS) == before
     assert _text_rows(fs, LOSS) == before
-    if epoch_breakdown:
+    if epoch_breakdown and initial_epoch is not None:
         assert _json_rows(fs, old + LOSS) == before
         assert fs.read(old + IMAGE, len(PNG), 0) == PNG
+    else:
+        assert "epoch-breakdown" not in fs.readdir("/")
 
     with source.open("ab") as stream:
         stream.write(_scalar(3, "train/epoch", 8, 111))
@@ -188,7 +193,7 @@ def test_epoch_alias_uses_the_escaped_canonical_tag(tmp_path: Path) -> None:
     (tmp_path / "events.out.tfevents.0").write_bytes(
         _scalar(0, "../epoch", 2, 100) + _image(10, "../escape")
     )
-    fs = TensorBoardFS(tmp_path, epoch_breakdown=True)
+    fs = TensorBoardFS(tmp_path)
     prefix = EPOCHS + "/epoch-2/images"
     assert fs.readdir(prefix) == [".", "..", "%2E%2E"]
     assert fs.read(prefix + "/%2E%2E/escape/000010.png", len(PNG), 0) == PNG

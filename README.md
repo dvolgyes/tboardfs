@@ -115,7 +115,8 @@ The mount indexes other event files when you access their run's contents.
 | `--scalar-format LIST` | `json,tsv` | Select the formats for scalar tables only. |
 | `--histogram-format LIST` | `json,tsv,npz` | Select the formats for both histogram bucket tables and distribution percentile tables. |
 | `--pr-curve-npy` | off | Add NPY files for PR curves alongside JSON and TSV. |
-| `-E`, `--epoch-breakdown` | off | Add epoch directories and coverage tables for recorded epochs. |
+| `-E`, `--epoch-breakdown` | on | Show epoch directories and coverage tables when recorded epochs produce grouped files. |
+| `-e`, `--no-epoch-breakdown` | — | Omit epoch directories and reports. |
 | `--step-digits N` | `6` | Zero-padding width of step file names, from 1 to 20. |
 | `--refresh-age-seconds S` | `150` | Minimum interval between local searches for new files and directories (`0` to search on each access, `inf` to freeze each directory after its first scan). |
 | `--source-check-seconds S` | `120` | Minimum interval between status checks of known event files in an accessed run. Accepts finite, nonnegative seconds; `0` checks on every access. |
@@ -169,8 +170,10 @@ SOURCE is one event file, a run directory, or a log directory.
 | `get SOURCE VPATH -o OUTPUT` | Write one virtual file to OUTPUT. `-o -` writes it to stdout. |
 | `copy-all SOURCE OUTDIR` | Copy the selected view into OUTDIR. |
 
-`list`, `get` and `copy-all` accept `--epoch-breakdown`, `--scalar-format`, `--histogram-format`, `--pr-curve-npy` and
-`--step-digits` with the same defaults and behavior as in filesystem mode.
+`list`, `get` and `copy-all` accept the same epoch breakdown, scalar format, histogram format, PR curve NPY and
+step-width options as filesystem mode.
+
+Epoch breakdown is on by default for typed files; use `-e` or `--no-epoch-breakdown` to turn it off.
 
 `list` and `copy-all` default to typed files.
 
@@ -181,7 +184,7 @@ Use `--view raw` for complete frames or `--view both` for both views.
 For a single event file, `tboardfs-file --framing-only list SOURCE` lists raw frames without decoding summaries or
 calling the payload classifier.
 
-`--framing-only` also works with `get` and `copy-all` and implies the raw view.
+`--framing-only` also works with `get` and `copy-all` and always uses the raw view.
 
 It checks both CRCs of every frame before producing output, even when you request only the first frame.
 
@@ -243,8 +246,10 @@ Start with `llms.txt` in the mounted run directory for field definitions and exa
 
 `catalog.json` lists the run's tags, canonical paths, formats, and observed coverage.
 
-When `--epoch-breakdown` creates epoch directories, `reports.epochs` lists the run-relative paths to `epochs.json` and
-`epochs.tsv`.
+When a run has epoch directories, `reports.epochs` lists the run-relative paths to `epochs.json` and `epochs.tsv`.
+
+With epoch breakdown disabled, the catalog is still available, but it lists no epoch reports and neither report file is
+produced.
 
 Both formats contain the same rows, and each `epoch_dir` points to an existing directory.
 
@@ -252,7 +257,7 @@ Use the same view options to extract the files with `tboardfs-file`:
 
 ```bash
 tboardfs-file get logs /experiment-1/catalog.json -o -
-tboardfs-file get -E logs /experiment-1/epochs.tsv -o -
+tboardfs-file get logs /experiment-1/epochs.tsv -o -
 ```
 
 ### Tags and Steps
@@ -267,7 +272,10 @@ tboardfs-file get -E logs /experiment-1/epochs.tsv -o -
 
 ### Epoch Breakdown
 
-Use `-E` or `--epoch-breakdown` when mounting to add `epoch-breakdown/epoch-N/<canonical path>` to each run.
+Mounts and typed `tboardfs-file` operations show `epoch-breakdown/epoch-N/<canonical path>` by default when a recorded
+epoch has files to group.
+
+Use `-e` or `--no-epoch-breakdown` to omit these directories and the epoch reports.
 
 For example, `images/train/input/000010.png` in epoch 2 also appears at
 `epoch-breakdown/epoch-2/images/train/input/000010.png`.
@@ -369,7 +377,7 @@ their producer order.
 | `relative_time` | Seconds since the first summary of the event file |
 | `value` | The scalar value |
 
-- The canonical `epoch` column follows these rules with or without `--epoch-breakdown`.
+- Disabling epoch breakdown does not change the canonical `epoch` column.
 - An unknown epoch is missing (`null` in JSON, `nan` in TSV and CSV).
 - In the `.npz` file, each column is an array with the same name. `value` keeps the stored type: float32 for TensorFlow
   1 and PyTorch scalars, or the dtype of a tensor scalar, such as float64 or int64.
@@ -388,8 +396,8 @@ A distribution table has the values that the TensorBoard Distributions tab shows
 93.32 and 100: the minimum, the maximum, and the positions of the mean and ±1, 2 and 3 standard deviations of a normal
 distribution. Each value interpolates linearly inside its histogram bucket.
 
-The canonical `epoch` column in both tables follows the [epoch marker rules](#epoch-markers), with or without
-`--epoch-breakdown`.
+The canonical `epoch` column in both tables follows the [epoch marker rules](#epoch-markers) even when epoch breakdown
+is disabled.
 
 For small tables with identical metadata on every row, the text writer formats those fields once.
 

@@ -14,6 +14,7 @@ from tboardfs.cli_options import (
     SCALAR_FORMAT,
     STEP_DIGITS,
 )
+from tboardfs.constants import DEFAULT_EPOCH_BREAKDOWN
 from tboardfs.file_tree import SingleEventTree, _CopyError, _NoEventError
 from tboardfs.host_publish import OutputPublisher, _OutputConflictError
 from tboardfs.model import TFRecordError
@@ -139,8 +140,8 @@ class _FileCli:
     ) -> tuple[SingleEventTree, str | None]:
         """Return the tree of a source; a source without events is a CLI error."""
         framing_only = click.get_current_context().meta.get("framing_only", False)
-        epoch_breakdown = cast(bool, params["epoch_breakdown"])
-        if framing_only and epoch_breakdown:
+        epoch_breakdown = cast(bool | None, params["epoch_breakdown"])
+        if framing_only and epoch_breakdown is True:
             raise click.UsageError(
                 "--framing-only cannot be used with --epoch-breakdown."
             )
@@ -156,7 +157,11 @@ class _FileCli:
                 scalar_format=cast(str, params["scalar_format"]),
                 histogram_format=cast(str, params["histogram_format"]),
                 pr_curve_npy=cast(bool, params["pr_curve_npy"]),
-                epoch_breakdown=epoch_breakdown,
+                epoch_breakdown=(
+                    DEFAULT_EPOCH_BREAKDOWN
+                    if epoch_breakdown is None
+                    else epoch_breakdown
+                ),
             ), view
         except _NoEventError as error:
             raise click.ClickException(str(error)) from error

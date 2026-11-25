@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from tboardfs._directory import _GuardPlans
-from tboardfs.constants import DEFAULT_HISTOGRAM_FORMATS
+from tboardfs.constants import DEFAULT_EPOCH_BREAKDOWN, DEFAULT_HISTOGRAM_FORMATS
+from tboardfs.epochs import _Epochs
 from tboardfs.export_formats import FormatList, _ExportFormats
 from tboardfs.leaf_cache import _MountTree
 from tboardfs.model import EventFileCache, RunCache, SidecarEntry
@@ -34,7 +35,7 @@ class _RunView:
 
     def __init__(self, scalars: FormatList, options: _MountKeywords) -> None:
         self.raw = options.pop("raw", False)
-        self.epochs = options.pop("epoch_breakdown", False)
+        self.epochs = options.pop("epoch_breakdown", DEFAULT_EPOCH_BREAKDOWN)
         self.formats = _ExportFormats.parse(
             scalars,
             options.pop("histogram_formats", DEFAULT_HISTOGRAM_FORMATS),
@@ -61,8 +62,14 @@ class _RunView:
         before: EventFileCache,
         step_digits: int,
     ) -> dict[str, Any] | None:
-        """Rebuild lazily when a new epoch marker could move existing entries."""
-        if self.epochs or before.source_path != max(run.files, default=None):
+        """Patch final-file appends that do not need a new epoch projection."""
+        if before.source_path != max(run.files, default=None):
+            return None
+        if self.epochs and any(
+            _Epochs.is_marker(tag)
+            for cache in run.files.values()
+            for tag in cache.scalars
+        ):
             return None
         return RunTree.append(
             tree,

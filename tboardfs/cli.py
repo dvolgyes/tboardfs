@@ -19,6 +19,7 @@ from tboardfs.cli_options import (
 from tboardfs.constants import (
     DEFAULT_CACHE_SIZE_MB,
     DEFAULT_DISCOVERY_SECONDS,
+    DEFAULT_EPOCH_BREAKDOWN,
     DEFAULT_INDEX_WORKERS,
     DEFAULT_SOURCE_CHECK_SECONDS,
     LOG_FORMAT,
@@ -129,6 +130,7 @@ def main(
             "only for testing"
         )
     logger.info("mounting {} at {}", source_path, mountpoint_path)
+    epoch_breakdown = cast(bool | None, params["epoch_breakdown"])
 
     filesystem = MountedTensorBoardFS(
         source_path,
@@ -139,7 +141,9 @@ def main(
         scalar_formats=cast(str, params["scalar_format"]),
         histogram_formats=cast(str, params["histogram_format"]),
         pr_curve_npy=cast(bool, params["pr_curve_npy"]),
-        epoch_breakdown=cast(bool, params["epoch_breakdown"]),
+        epoch_breakdown=(
+            DEFAULT_EPOCH_BREAKDOWN if epoch_breakdown is None else epoch_breakdown
+        ),
         log_to_screen=foreground,
         cache_size_mb=cast(int, params["cache_size_mb"]),
         owner=(0, 0) if params["root_owner"] else (os.getuid(), os.getgid()),

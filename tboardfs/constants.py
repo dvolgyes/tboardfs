@@ -12,6 +12,7 @@ SCALAR_COLUMNS = ("epoch", "step", "wall_time", "relative_time", "value")
 TABLE_FORMATS = ("json", "tsv", "csv", "npz")
 DEFAULT_SCALAR_FORMATS = ("json", "tsv")
 DEFAULT_HISTOGRAM_FORMATS = ("json", "tsv", "npz")
+DEFAULT_EPOCH_BREAKDOWN = True
 MAX_STEP_DIGITS = 20  # an int64 step and its sign
 LOG_LEVELS = ("TRACE", "DEBUG", "INFO", "SUCCESS", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_CACHE_SIZE_MB = 1024

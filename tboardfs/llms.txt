@@ -20,7 +20,8 @@ An opaque `.bin` file is not a complete event frame and does not establish that 
 ## Find epoch data
 
 If the catalog lists `reports.epochs`, its `json` and `tsv` paths point to two encodings of the same epoch report.
-The report is available with `--epoch-breakdown` when the run has epoch directories.
+Epoch breakdown is on by default, but reports appear only when the run has epoch directories.
+Use `-e` or `--no-epoch-breakdown` to omit the directories and reports without removing the catalog.
 Each row covers one epoch and scope.
 The scope is the first component of the original tag.
 
@@ -43,4 +44,4 @@ At a duplicate step, the last marker in source and producer order wins.
 A valid marker is a finite integer in `[0, 2**63)`.
 An invalid applicable marker blocks fallback.
 Data without a known epoch remains at its canonical path.
-The canonical scalar `epoch` column uses these rules even without `--epoch-breakdown`.
+Disabling epoch breakdown does not change the canonical scalar `epoch` column.

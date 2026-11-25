@@ -86,7 +86,7 @@ def _scope_rows(
 def _get_bytes(source: Path, path: str) -> bytes:
     result = CliRunner().invoke(
         main,
-        ["get", str(source), path, "-o", "-", "--scalar-format", "json,tsv", "-E"],
+        ["get", str(source), path, "-o", "-"],
     )
     assert result.exit_code == 0, result.output
     return result.stdout_bytes
@@ -98,7 +98,7 @@ def _append(path: Path, frame: bytes) -> None:
 
 
 def test_catalog_exists_without_epoch_breakdown(run_dir: Path) -> None:
-    fs = TensorBoardFS(run_dir, index_workers=1)
+    fs = TensorBoardFS(run_dir, epoch_breakdown=False, index_workers=1)
 
     catalog = _catalog(fs)
     assert catalog["version"] == 1
@@ -135,7 +135,7 @@ def test_catalog_describes_canonical_files_and_safe_original_tags(
 
 def test_catalog_counts_series_once_and_ignores_aliases(run_dir: Path) -> None:
     fs = TensorBoardFS(run_dir, epoch_breakdown=True, raw=True, index_workers=1)
-    ordinary = TensorBoardFS(run_dir, index_workers=1)
+    ordinary = TensorBoardFS(run_dir, epoch_breakdown=False, index_workers=1)
     catalog = _catalog(fs)
     assert catalog == _catalog(ordinary) | {"reports": catalog["reports"]}
 
@@ -182,9 +182,7 @@ def test_epoch_tables_match_rows_and_global_column_schema(run_dir: Path) -> None
 def test_file_get_matches_mount_for_analysis_files(
     run_dir: Path, source_kind: str
 ) -> None:
-    fs = TensorBoardFS(
-        run_dir, scalar_formats="json,tsv", epoch_breakdown=True, index_workers=1
-    )
+    fs = TensorBoardFS(run_dir, index_workers=1)
     if source_kind == "directory":
         source = run_dir.parent
         prefix = f"/{RUN_NAME}"
@@ -199,7 +197,7 @@ def test_file_get_matches_mount_for_analysis_files(
 def test_epoch_report_files_need_enabled_breakdown_and_epoch_dirs(
     run_dir: Path, tmp_path: Path
 ) -> None:
-    ordinary = TensorBoardFS(run_dir, index_workers=1)
+    ordinary = TensorBoardFS(run_dir, epoch_breakdown=False, index_workers=1)
     assert "epochs.json" not in ordinary.readdir("/")
     assert "epochs.tsv" not in ordinary.readdir("/")
     assert _catalog(ordinary)["reports"] == {}
@@ -234,7 +232,11 @@ def test_marker_only_epoch_reports_core_fields(tmp_path: Path) -> None:
 
 def test_catalog_refreshes_after_append_without_epoch_breakdown(run_dir: Path) -> None:
     fs = TensorBoardFS(
-        run_dir, index_workers=1, refresh_age_seconds=0, source_check_seconds=0
+        run_dir,
+        epoch_breakdown=False,
+        index_workers=1,
+        refresh_age_seconds=0,
+        source_check_seconds=0,
     )
     before = next(item for item in _catalog(fs)["tags"] if item["tag"] == "train/loss")
     event = run_dir / EVENT_NAME
