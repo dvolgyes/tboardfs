@@ -119,6 +119,8 @@ On kernels that support `READDIRPLUS`, the Rust mount returns directory names an
 
 This reduces lookup requests during recursive reads but can slow listings that only need names.
 
+The mount reuses one buffer for event-log span reads without changing the source file checks.
+
 The mount formats shared scalar values once for JSON and TSV while preserving each format's representation of missing
 and nonfinite values.
 

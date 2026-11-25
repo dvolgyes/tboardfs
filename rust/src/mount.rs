@@ -155,6 +155,7 @@ impl Tree {
 
 struct Mount {
     tree: Mutex<Tree>,
+    read_buf: Mutex<Vec<u8>>,
     uid: u32,
     gid: u32,
 }
@@ -345,9 +346,13 @@ impl Filesystem for Mount {
                 offset: start,
                 ..
             } => {
-                let mut data = vec![0; size];
-                match source.read(&mut data, start + offset) {
-                    Ok(()) => reply.data(&data),
+                let mut buffer = self.read_buf.lock().unwrap();
+                if buffer.len() < size {
+                    buffer.resize(size, 0);
+                }
+                let data = &mut buffer[..size];
+                match source.read(data, start + offset) {
+                    Ok(()) => reply.data(data),
                     Err(err) => {
                         eprintln!("tboardfs-rust: reading inode {}: {err}", ino.0);
                         reply.error(Errno::EIO);
@@ -389,6 +394,7 @@ pub(crate) fn mount(root: Root, mountpoint: &Path, workers: usize, raw: bool) ->
     }
     let fs = Mount {
         tree: Mutex::new(tree),
+        read_buf: Mutex::new(Vec::new()),
         uid: rustix::process::geteuid().as_raw(),
         gid: rustix::process::getegid().as_raw(),
     };
