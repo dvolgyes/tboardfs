@@ -3,6 +3,7 @@ mod embedded_native;
 mod event;
 mod graph_proto;
 mod histogram;
+mod mesh;
 mod mount;
 mod pr_curve;
 mod record;

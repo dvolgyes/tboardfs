@@ -13,6 +13,7 @@ use rayon::ThreadPool;
 use crate::event::{self, Cell, Item, Media, Number, TextKind};
 use crate::graph_proto;
 use crate::histogram::{self, Observation};
+use crate::mesh;
 use crate::pr_curve;
 use crate::record;
 use crate::scalar::{self, Dtype, Dtypes, Row};
@@ -325,6 +326,7 @@ struct Index {
     embedded: BTreeMap<String, BTreeMap<String, Span>>,
     graphs: Vec<Span>,
     meta_graphs: Vec<Span>,
+    meshes: BTreeMap<(String, i64), mesh::Group>,
 }
 
 pub(crate) fn index(
@@ -347,6 +349,7 @@ pub(crate) fn index(
         embedded,
         graphs,
         meta_graphs,
+        meshes,
     } = index;
     let markers = markers(&mut scalars);
     if !scalars.is_empty() {
@@ -360,6 +363,19 @@ pub(crate) fn index(
     let digits = options.step_digits;
     write_histograms(&mut dir, histograms, &markers, &options.histograms, digits)?;
     write_graphs(&mut dir, graphs, meta_graphs)?;
+    for ((tag, step), group) in meshes {
+        match group.render() {
+            Ok(files) if !files.is_empty() => {
+                let dir = dir.dir("meshes".into()).tag(&tag);
+                let step = format!("{step:0digits$}");
+                for (ext, bytes) in files {
+                    dir.step_bytes(&step, ext, bytes);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => eprintln!("tboardfs-rust: mesh {tag:?} at step {step}: {err}"),
+        }
+    }
     for ((tab, plugin, tag, step), json) in fallbacks {
         let tab = dir.dir(tab.into());
         let parent = match plugin {
@@ -612,6 +628,9 @@ fn index_shard(
                                     }
                                 }
                             }
+                        }
+                        Item::Mesh { tag, part, array } if supported_tag(&tag) => {
+                            index.meshes.entry((tag, step)).or_default().push(part, array.into_owned());
                         }
                         Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
                             let tab = event::plugin_tab(plugin);

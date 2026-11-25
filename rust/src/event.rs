@@ -55,6 +55,11 @@ pub(crate) enum Item<'a> {
         tag: &'a str,
         array: Array<'a>,
     },
+    Mesh {
+        tag: String,
+        part: crate::mesh::Part,
+        array: Array<'a>,
+    },
     Strings {
         tag: &'a str,
         kind: TextKind,
@@ -187,6 +192,14 @@ impl<'a> Array<'a> {
         self.data
     }
 
+    pub(crate) fn into_owned(self) -> Array<'static> {
+        Array {
+            shape: self.shape,
+            dtype: self.dtype,
+            data: Cow::Owned(self.data.into_owned()),
+        }
+    }
+
     fn descr(&self) -> &'static str {
         numeric_dtype(self.dtype).unwrap().npy
     }
@@ -228,24 +241,24 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-struct Wire<'a> {
+pub(crate) struct Wire<'a> {
     data: &'a [u8],
     reader: BytesReader,
 }
 
 impl<'a> Wire<'a> {
-    fn new(data: &'a [u8]) -> Self {
+    pub(crate) fn new(data: &'a [u8]) -> Self {
         Self {
             data,
             reader: BytesReader::from_bytes(data),
         }
     }
 
-    fn rest(&self) -> &'a [u8] {
+    pub(crate) fn rest(&self) -> &'a [u8] {
         &self.data[self.data.len() - self.reader.len()..]
     }
 
-    fn next(&mut self) -> Result<Option<u32>> {
+    pub(crate) fn next(&mut self) -> Result<Option<u32>> {
         if self.reader.is_eof() {
             return Ok(None);
         }
@@ -256,7 +269,7 @@ impl<'a> Wire<'a> {
         Ok(Some(tag))
     }
 
-    fn varint(&mut self) -> Result<u64> {
+    pub(crate) fn varint(&mut self) -> Result<u64> {
         self.reader.read_varint64(self.data)
     }
 
@@ -268,7 +281,7 @@ impl<'a> Wire<'a> {
         self.reader.read_fixed64(self.data)
     }
 
-    fn bytes(&mut self) -> Result<&'a [u8]> {
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8]> {
         let len = usize::try_from(self.varint()?).map_err(|_| Error::Varint)?;
         let rest = self.rest();
         let data = rest.get(..len).ok_or(Error::UnexpectedEndOfBuffer)?;
@@ -276,11 +289,11 @@ impl<'a> Wire<'a> {
         Ok(data)
     }
 
-    fn string(&mut self) -> Result<&'a str> {
+    pub(crate) fn string(&mut self) -> Result<&'a str> {
         Ok(std::str::from_utf8(self.bytes()?)?)
     }
 
-    fn skip(&mut self, tag: u32, depth: u8) -> Result<()> {
+    pub(crate) fn skip(&mut self, tag: u32, depth: u8) -> Result<()> {
         match tag & 7 {
             0 => {
                 self.varint()?;
@@ -466,6 +479,19 @@ fn value<'a>(
             74 => read_metadata(wire.bytes()?, &mut plugin, &mut plugin_content)?,
             tag => wire.skip(tag, 0)?,
         }
+    }
+    if plugin.eq_ignore_ascii_case("mesh") || plugin.eq_ignore_ascii_case("meshes") {
+        if !matches!(active, Value::Tensor) {
+            return Ok(());
+        }
+        let Some((tag, part)) = crate::mesh::Part::parse(plugin_content, name) else {
+            return Ok(());
+        };
+        if let Some(array) = tensor.array(tensor_fields, generated_budget, None)? {
+            reserve_items(items, 1)?;
+            items.push(Item::Mesh { tag, part, array });
+        }
+        return Ok(());
     }
     let before = items.len();
     match active {
