@@ -64,24 +64,11 @@ Run tboardfs directly with uv:
 uvx tboardfs SOURCE MOUNTPOINT
 ```
 
-On x86-64 Linux with GIL-enabled CPython, libfuse 2.9 and mfusepy 3.1.1, a second optional extension lets FUSE workers
-reuse Python thread state and copy encoded stat data directly into libfuse's reply buffer.
-
-This does not change source validation or the size reported for an open handle.
-
-Other builds, including libfuse 3 mounts, use the ordinary mfusepy callbacks.
-
-To build a pure Python wheel, use `TBOARDFS_PURE_PYTHON=1 uv build --wheel`.
-
-Set `TBOARDFS_PURE_PYTHON=1` for a strict editable install on a machine without a C compiler.
-
-If an installed extension cannot load, tboardfs reports the import error rather than hiding the installation problem.
-
-Reinstall from a pure Python wheel to use the portable implementation.
+Use `uv build` to build the pure Python wheel and source distribution without a C compiler.
 
 ## Experimental Rust Mount
 
-`tboardfs-rust` is a separate Linux proof of concept that leaves the Python package unchanged.
+`tboardfs-rust` is the separate, accelerated Linux mount and is not part of the Python distribution.
 
 Build it from the repository with Rust 1.85 or later:
 

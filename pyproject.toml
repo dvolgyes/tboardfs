@@ -22,7 +22,6 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "cffi>=2.0,<3 ; implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'linux'",
     "click>=8.5.1,<9.0",
     "google-crc32c>=1.7,<2",
     "loguru>=0.8,<1.0",
@@ -40,10 +39,7 @@ tboardfs = "tboardfs:main"
 tboardfs-file = "tboardfs.file_cli:main"
 
 [build-system]
-requires = [
-    "setuptools>=84.2.1",
-    "cffi>=2.0,<3 ; implementation_name == 'cpython' and platform_machine == 'x86_64' and sys_platform == 'linux'",
-]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
@@ -51,7 +47,7 @@ include = ["tboardfs", "tboardfs.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-tboardfs = ["py.typed", "_sibling_stat.c", "llms.txt"]
+tboardfs = ["py.typed", "llms.txt"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

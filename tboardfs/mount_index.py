@@ -6,7 +6,6 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from importlib import import_module
-from importlib.util import find_spec
 from pathlib import Path
 from stat import S_ISREG
 from typing import Any, TypedDict
@@ -17,7 +16,7 @@ from tboardfs._directory import _PlainDirectory
 from tboardfs.constants import DEFAULT_INDEX_WORKERS, DEFAULT_SOURCE_CHECK_SECONDS
 from tboardfs.disk_index import DiskIndex, _IndexHit
 from tboardfs.event_source import EventSource
-from tboardfs.file_status import _HAS_BIRTH_TIME, FileIdentity
+from tboardfs.file_status import FileIdentity
 from tboardfs.indexer import _EventIndexer
 from tboardfs.model import EventFileCache, RunCache
 
@@ -149,26 +148,12 @@ class _IndexOptions:
 type _SiblingFiles = tuple[tuple[bytes, tuple[int | None, ...]], ...]
 
 
-_native_status = (
-    import_module("tboardfs._sibling_stat")
-    if not _HAS_BIRTH_TIME and find_spec("tboardfs._sibling_stat") is not None
-    else None
-)
-_match_siblings: Callable[[int, _SiblingFiles], bool] | None = (
-    _native_status.matches if _native_status is not None else None
-)
-_prepare_siblings: (
-    Callable[[bytes, _SiblingFiles], Callable[[], bool] | None] | None
-) = getattr(_native_status, "prepare_siblings", None)
-
-
 @dataclass(frozen=True, slots=True)
 class _SiblingSnapshot:
     """Compare the last indexed siblings without reconstructing the update plan."""
 
     parent: _PlainDirectory
     files: _SiblingFiles
-    prepared: Callable[[], bool] | None
     paths: frozenset[Path]
 
     @classmethod
@@ -190,22 +175,14 @@ class _SiblingSnapshot:
             if path.parent != parent or path in roots or path.name in ("", ".", ".."):
                 return None
             files.append((os.fsencode(path.name), cache.progress.checked_status))
-        rows = tuple(files)
-        prepared = (
-            _prepare_siblings(directory.name, rows) if _prepare_siblings else None
-        )
-        return cls(directory, rows, prepared, frozenset(run.files))
+        return cls(directory, tuple(files), frozenset(run.files))
 
     def matches(self) -> bool:
         """Check fresh no-follow status; defer any uncertain or changed source."""
-        if self.prepared is not None:
-            return self.prepared()
         fd = self.parent.open()
         if fd is None:
             return False
         try:
-            if _match_siblings is not None:
-                return _match_siblings(fd, self.files)
             for name, expected in self.files:
                 status = os.lstat(name, dir_fd=fd)
                 if (

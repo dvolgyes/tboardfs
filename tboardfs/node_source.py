@@ -1,13 +1,10 @@
 """Identify source-backed nodes and enforce the mounted source path guard."""
 
-import os
 from collections.abc import Callable
 from errno import EIO, ENOENT
 from pathlib import Path
-from stat import S_ISREG
 from typing import Any
 
-from tboardfs._directory import _GuardPlans, _OpenHow
 from tboardfs.errors import fuse_error
 from tboardfs.event_source import EventSource
 
@@ -44,7 +41,6 @@ class _NodeSource:
         cls,
         node: dict[str, Any],
         *,
-        plans: _GuardPlans | None,
         mountpoint: Path | None,
         storage: Path | None,
     ) -> None:
@@ -53,14 +49,6 @@ class _NodeSource:
         if source is None:
             return
         try:
-            fd = _OpenHow.open_source(source, plans, mountpoint)
-            if fd is not None:
-                try:
-                    if not S_ISREG(os.fstat(fd).st_mode):
-                        raise OSError(EIO, "source is not a regular file", source)
-                finally:
-                    os.close(fd)
-                return
             EventSource.open(
                 source, mountpoint=mountpoint, storage=storage, buffering=0
             ).close()

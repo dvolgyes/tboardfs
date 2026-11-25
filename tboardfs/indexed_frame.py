@@ -26,6 +26,7 @@ def _seek_read(fd: int, size: int, offset: int) -> bytes:
 
 def _pread_extent(path: Path, ref: FrameRef, *, fd: int | None = None) -> bytes:
     guarded = fd is not None
+    owns_fd = fd is None
     if fd is None:
         fd = os.open(path, _READ_FLAGS)
     try:
@@ -46,7 +47,8 @@ def _pread_extent(path: Path, ref: FrameRef, *, fd: int | None = None) -> bytes:
             result.extend(part)
         return bytes(result)
     finally:
-        os.close(fd)
+        if owns_fd:
+            os.close(fd)
 
 
 class IndexedFrame:

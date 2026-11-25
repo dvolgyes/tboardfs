@@ -242,11 +242,11 @@ def test_guard_does_not_truncate_an_invalid_source_path(tmp_path: Path) -> None:
     assert not fs._allowed(event.with_name(event.name + "\0suffix"))
 
 
-@pytest.mark.parametrize("disable_native", [False, True], ids=["default", "fallback"])
+@pytest.mark.parametrize("force_fallback", [False, True], ids=["default", "fallback"])
 def test_discovery_filters_fresh_links_to_protected_roots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disable_native: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, force_fallback: bool
 ) -> None:
-    if disable_native:
+    if force_fallback:
         monkeypatch.setattr(_directory, "_OPEN_PATH", None)
     root = tmp_path.resolve()
     source = root / "source"

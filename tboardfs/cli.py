@@ -7,7 +7,6 @@ from typing import cast
 import click
 from loguru import logger
 
-from tboardfs._mount_session import mount
 from tboardfs.cli_options import (
     EPOCH_BREAKDOWN,
     HISTOGRAM_FORMAT,
@@ -24,6 +23,7 @@ from tboardfs.constants import (
     DEFAULT_SOURCE_CHECK_SECONDS,
     LOG_FORMAT,
 )
+from tboardfs.mount_binding import MountBinding
 from tboardfs.mount_index import _DEFAULT_DISK_INDEX_SIZE_MB
 from tboardfs.mounted import MountedTensorBoardFS
 from tboardfs.stdlib_logging import StdlibToLoguru
@@ -159,7 +159,7 @@ def main(
         passthrough=not cast(bool, params["no_passthrough"]),
     )
     try:
-        mount(
+        MountBinding(
             filesystem,
             str(mountpoint_path),
             foreground=foreground,

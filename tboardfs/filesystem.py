@@ -494,18 +494,18 @@ class TensorBoardFS:
             return render_node(node)
         data = self._renders.get(key)
         if data is None:
+            index = self._state.index
             data = _render_miss(
                 node,
                 self._allowed,
-                self._state.guard_plans,
-                self._state.index.mountpoint,
+                index.mountpoint,
+                index.storage,
             )
             self._renders.put(key, data)
         else:
             index = self._state.index
             _NodeSource.require_readable(
                 node,
-                plans=self._state.guard_plans,
                 mountpoint=index.mountpoint,
                 storage=index.storage,
             )
@@ -665,7 +665,7 @@ class TensorBoardFS:
         directory: Path,
         entries: list[os.DirEntry[str]] | None,
     ) -> tuple[list[Path], list[os.DirEntry[str]] | None]:
-        """Prefilter private storage only when refresh uses native stat without a mount."""
+        """Filter private storage from cached sources without a fresh listing."""
         if entries is None:
             index = self._state.index
             if index.mountpoint is None and index.storage is not None:

@@ -1,4 +1,4 @@
-"""The mount adapter maps raw FUSE file info onto TensorBoardFS handles."""
+"""The mfusepy mount adapter maps raw FUSE file info onto TensorBoardFS handles."""
 
 import json
 import os
@@ -14,8 +14,6 @@ import mfusepy
 import pytest
 from test_open_handles import LOSS, _append
 
-from tboardfs import _mount_callbacks
-from tboardfs._mount_session import mount
 from tboardfs.constants import DEFAULT_SOURCE_CHECK_SECONDS
 from tboardfs.file_attributes import _FileAttributes
 from tboardfs.mount_binding import MountBinding
@@ -53,7 +51,7 @@ def _binding(fs: MountedTensorBoardFS, monkeypatch: pytest.MonkeyPatch) -> Mount
     return MountBinding(fs, "/unused", raw_fi=True)
 
 
-def _native_stat(
+def _stat(
     binding: MountBinding, path: str, info: mfusepy.fuse_file_info | None = None
 ) -> mfusepy.c_stat:
     actual, expected = mfusepy.c_stat(), mfusepy.c_stat()
@@ -67,7 +65,7 @@ def _native_stat(
     return actual
 
 
-def test_native_getattr_repopulates_stat_from_resolved_fields(
+def test_getattr_repopulates_stat_from_resolved_fields(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Equal sizes and whole seconds cannot hide mode, owner or mtime changes."""
@@ -88,7 +86,7 @@ def test_native_getattr_repopulates_stat_from_resolved_fields(
     monkeypatch.setattr(fs, "_attributes", resolve)
     for current in (directory, empty, file, other_owner, later, directory, file):
         attrs[LOSS] = current
-        result = _native_stat(binding, LOSS)
+        result = _stat(binding, LOSS)
         assert S_IFMT(result.st_mode) == (S_IFDIR if current.directory else S_IFREG)
         assert result.st_size == current.size
         assert (result.st_uid, result.st_gid) == current.owner
@@ -103,23 +101,24 @@ def test_native_getattr_repopulates_stat_from_resolved_fields(
     assert raised.value.errno == ENOENT
 
 
-def test_native_getattr_keeps_old_handle_after_append(
+def test_getattr_keeps_old_handle_after_append(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fs, event = _mounted(tmp_path, source_check_seconds=0)
     binding = _binding(fs, monkeypatch)
     info = mfusepy.fuse_file_info()
     assert fs.open(LOSS, info) == 0
-    original = _native_stat(binding, LOSS, info)
-    assert _native_stat(binding, LOSS).st_size == original.st_size
+    original = _stat(binding, LOSS, info)
+    assert _stat(binding, LOSS).st_size == original.st_size
 
     _append(event, 2)
 
-    current = _native_stat(binding, LOSS)
+    current = _stat(binding, LOSS)
     assert current.st_size > original.st_size
-    pinned = _native_stat(binding, LOSS, info)
+    pinned = _stat(binding, LOSS, info)
     assert pinned.st_size == len(fs.read(LOSS, 1 << 20, 0, info))
     assert bytes(pinned) == bytes(original)
+    assert fs.release(LOSS, info) == 0
 
 
 def test_open_uses_direct_io_and_keeps_a_version(tmp_path: Path) -> None:
@@ -213,7 +212,7 @@ def test_llms_guide_survives_incremental_run_updates(tmp_path: Path) -> None:
     assert ("llms.txt", S_IFREG, 0) in fs.readdir("/experiment", 0)
 
 
-def test_fallback_init_returns_while_newest_event_is_parsing(
+def test_mount_init_returns_while_newest_event_is_parsing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = tmp_path / "source"
@@ -247,7 +246,6 @@ def test_fallback_init_returns_while_newest_event_is_parsing(
         return parse(path, **kwargs)
 
     monkeypatch.setattr(_RunData, "parse_event_file", staticmethod(gated_parse))
-    monkeypatch.setattr(_mount_callbacks, "_supported", lambda: False)
     ready = Event()
 
     def binding_init(
@@ -274,7 +272,7 @@ def test_fallback_init_returns_while_newest_event_is_parsing(
     original_warm_index = MountedTensorBoardFS._warm_index
     monkeypatch.setattr(MountedTensorBoardFS, "_warm_index", finish_warmup)
     try:
-        mount(
+        MountBinding(
             fs,
             str(mountpoint),
             foreground=True,
@@ -296,3 +294,33 @@ def test_fallback_init_returns_while_newest_event_is_parsing(
     rows = json.loads(fs.read("/scalars/loss.json", 4096, 0))
     assert [row["step"] for row in rows] == [1]
     assert parsed == [newest, older]
+
+
+def test_mount_does_not_start_warmup_when_operations_init_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fs = MountedTensorBoardFS(tmp_path)
+    failure = RuntimeError("operation init failed")
+    warmups: list[bool] = []
+
+    def init_operations(_path: str) -> None:
+        raise failure
+
+    def binding_init(
+        binding: mfusepy.FUSE,
+        operations: MountedTensorBoardFS,
+        _mountpoint: str,
+        **_options: object,
+    ) -> None:
+        binding.operations = operations
+        binding._init(None, None)
+
+    monkeypatch.setattr(fs, "init", init_operations)
+    monkeypatch.setattr(fs, "_start_index_warmup", lambda: warmups.append(True))
+    monkeypatch.setattr(mfusepy.FUSE, "__init__", binding_init)
+
+    with pytest.raises(RuntimeError) as raised:
+        MountBinding(fs, "/unused", raw_fi=True)
+
+    assert raised.value is failure
+    assert warmups == []

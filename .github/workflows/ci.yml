@@ -34,8 +34,6 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        env:
-          TBOARDFS_NATIVE: "1"
         run: uv sync --locked --dev
 
       - name: Run tests

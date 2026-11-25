@@ -1,12 +1,12 @@
 """Keep discovery, source checks, publications, and open handles local to one mount."""
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib.resources import files as package_files
 from pathlib import Path
 from typing import Any
 
-from tboardfs._directory import _GuardPlans
 from tboardfs.constants import DEFAULT_EPOCH_BREAKDOWN, DEFAULT_HISTOGRAM_FORMATS
 from tboardfs.epochs import _Epochs
 from tboardfs.export_formats import FormatList, _ExportFormats
@@ -124,7 +124,7 @@ class _FsState:
     """The mount lock protects run publications, source clocks and handle ownership."""
 
     index: _IndexOptions
-    guard_plans: _GuardPlans | None
+    guard_plans: Callable[[Path], tuple[tuple[str, ...], bool] | None] | None
     runs: dict[tuple[str, ...], RunCache] = field(default_factory=dict)
     directories: dict[tuple[str, ...], _Directory] = field(default_factory=dict)
     tree: _MountTree = field(default_factory=_MountTree)

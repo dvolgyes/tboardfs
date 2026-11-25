@@ -3,7 +3,6 @@
 import json
 import os
 import struct
-from collections.abc import Callable
 from errno import EBADF, EIO, ENOENT
 from pathlib import Path
 from stat import S_IFDIR, S_IFREG
@@ -12,7 +11,7 @@ from typing import NoReturn
 import pytest
 from test_open_handles import _append, _loss_record
 
-from tboardfs import TensorBoardFS, _directory
+from tboardfs import TensorBoardFS
 from tboardfs.crc32c import masked_crc32c
 from tboardfs.file_tree import SingleEventTree
 from tboardfs.mounted import MountedTensorBoardFS
@@ -187,17 +186,6 @@ def _guarded_mount(source: Path) -> tuple[TensorBoardFS, str]:
     return fs, virtual
 
 
-def _native_open(source: Path) -> Callable[[bytes], int]:
-    native_open = _directory._open_readonly
-    if native_open is None:
-        pytest.skip("native guarded open is unavailable")
-    fd = native_open(os.fsencode(source))
-    if fd < 0:
-        pytest.skip("native guarded open does not work on the test path")
-    os.close(fd)
-    return native_open
-
-
 def _assert_closed(fd: int) -> None:
     with pytest.raises(OSError) as closed:
         os.fstat(fd)
@@ -215,17 +203,19 @@ def test_guarded_mount_reads_the_authorized_descriptor_after_replacement(
     replacement = tmp_path / "replacement"
     replacement.write_bytes(_loss_record(2))
     fs, virtual = _guarded_mount(source)
-    native_open = _native_open(source)
     descriptors: list[int] = []
+    original_open = os.open
 
-    def replace_after_open(path: bytes) -> int:
-        fd = native_open(path)
-        if path == os.fsencode(source) and fd >= 0:
+    def replace_after_open(
+        path: str | bytes, flags: int, *, dir_fd: int | None = None
+    ) -> int:
+        fd = original_open(path, flags, dir_fd=dir_fd)
+        if path == source.name and dir_fd is not None:
             descriptors.append(fd)
             replacement.replace(source)
         return fd
 
-    monkeypatch.setattr(_directory, "_open_readonly", replace_after_open)
+    monkeypatch.setattr(os, "open", replace_after_open)
     handle = fs.open(virtual, os.O_RDONLY)
     try:
         assert fs.read(virtual, len(original) + 1, 0, handle) == original
@@ -247,14 +237,35 @@ def test_guarded_mount_denies_lexical_private_path_before_open(
     node, key = unguarded._locate(f"/raw/{private.name}/{_name(0)}")
     guarded = TensorBoardFS(tmp_path, mountpoint=mount, raw=True)
 
-    def unexpected_open(*args: object, **kwargs: object) -> NoReturn:
-        pytest.fail("render attempted to open the private payload")
+    original_open = os.open
 
-    monkeypatch.setattr(_directory, "_open_readonly", unexpected_open)
-    monkeypatch.setattr(os, "open", unexpected_open)
+    def guard_open(path: str | bytes, flags: int, *, dir_fd: int | None = None) -> int:
+        if path in (mount.name, private.name):
+            pytest.fail(f"protected path component opened: {path}")
+        return original_open(path, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", guard_open)
     with pytest.raises(OSError) as denied:
         guarded._node_bytes(node, key)
     assert denied.value.errno == ENOENT
+
+
+@pytest.mark.parametrize(("loop", "errno"), [(False, EIO), (True, ENOENT)])
+def test_guarded_mount_distinguishes_unavailable_and_denied_sources(
+    tmp_path: Path, loop: bool, errno: int
+) -> None:
+    run = tmp_path.resolve() / "run"
+    run.mkdir()
+    source = run / _EVENTS
+    source.write_bytes(_loss_record(1))
+    fs, virtual = _guarded_mount(source)
+    source.unlink()
+    if loop:
+        source.symlink_to(source.name)
+
+    with pytest.raises(OSError) as rejected:
+        fs.open(virtual, os.O_RDONLY)
+    assert rejected.value.errno == errno
 
 
 @pytest.mark.parametrize("link", ["parent", "event"])
@@ -286,7 +297,6 @@ def test_guarded_mount_closes_descriptor_on_frame_error(
     original = _loss_record(1)
     source.write_bytes(original)
     fs, virtual = _guarded_mount(source)
-    native_open = _native_open(source)
     if change == "new inode":
         replacement = tmp_path / "replacement"
         replacement.write_bytes(original)
@@ -297,14 +307,17 @@ def test_guarded_mount_closes_descriptor_on_frame_error(
         source.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
 
     descriptors: list[int] = []
+    original_open = os.open
 
-    def observe_open(path: bytes) -> int:
-        fd = native_open(path)
-        if path == os.fsencode(source) and fd >= 0:
+    def observe_open(
+        path: str | bytes, flags: int, *, dir_fd: int | None = None
+    ) -> int:
+        fd = original_open(path, flags, dir_fd=dir_fd)
+        if path == source.name and dir_fd is not None:
             descriptors.append(fd)
         return fd
 
-    monkeypatch.setattr(_directory, "_open_readonly", observe_open)
+    monkeypatch.setattr(os, "open", observe_open)
     with pytest.raises(OSError) as rejected:
         fs.open(virtual, os.O_RDONLY)
     assert rejected.value.errno == EIO
