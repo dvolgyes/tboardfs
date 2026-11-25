@@ -1,8 +1,10 @@
+mod custom_scalars;
 mod embedded_archive;
 mod embedded_native;
 mod event;
 mod graph_proto;
 mod histogram;
+mod hparams;
 mod keras_graph;
 mod mesh;
 mod mount;

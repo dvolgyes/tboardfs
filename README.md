@@ -115,6 +115,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Tagged RunMetadata and TensorFlow 2 graph summaries expose the original records, with graph and profile companions
   when the producer supplies the corresponding data.
 - Mesh summaries produce OBJ, binary PLY, NPZ arrays, and JSON metadata.
+- HParams and custom scalar summaries expose `hparams/hparams.json` and `custom_scalars/layout.json` when valid records
+  are available.
 - Histogram bucket and percentile tables default to JSON, TSV, and NPZ, with a comma-separated `--histogram-format`
   selection from `json,tsv,npz,csv`.
 - Precision-recall curves expose JSON and TSV, with the original NPY array available through `--pr-curve-npy`.

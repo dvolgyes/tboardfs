@@ -13,6 +13,7 @@ use rayon::ThreadPool;
 use crate::event::{self, Cell, GraphKind, Item, Media, Number, TextKind};
 use crate::graph_proto;
 use crate::histogram::{self, Observation};
+use crate::hparams::Hparams;
 use crate::mesh;
 use crate::pr_curve;
 use crate::record;
@@ -328,6 +329,8 @@ struct Index {
     graphs: Vec<Span>,
     meta_graphs: Vec<Span>,
     meshes: BTreeMap<(String, i64), mesh::Group>,
+    hparams: Hparams,
+    layout: Option<Vec<u8>>,
 }
 
 pub(crate) fn index(
@@ -351,8 +354,24 @@ pub(crate) fn index(
         graphs,
         meta_graphs,
         meshes,
+        hparams,
+        layout,
     } = index;
     let markers = markers(&mut scalars);
+    let metrics = scalars.iter().filter_map(|(tag, series)| {
+        series
+            .rows
+            .last()
+            .map(|row| (tag.as_str(), series.dtypes.common().cast(row.value)))
+    });
+    if let Some(json) = hparams.render(metrics) {
+        dir.dir("hparams".into())
+            .file("hparams.json".into(), Content::Bytes(json));
+    }
+    if let Some(json) = layout {
+        dir.dir("custom_scalars".into())
+            .file("layout.json".into(), Content::Bytes(json));
+    }
     if !scalars.is_empty() {
         write_scalars(
             dir.dir("scalars".into()),
@@ -652,6 +671,8 @@ fn index_shard(
                         Item::Mesh { tag, part, array } if supported_tag(&tag) => {
                             index.meshes.entry((tag, step)).or_default().push(part, array.into_owned());
                         }
+                        Item::Hparams(content) => index.hparams.add(content),
+                        Item::Layout(layout) => { index.layout.get_or_insert(layout); }
                         Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
                             let tab = event::plugin_tab(plugin);
                             let plugin = (tab == "plugins").then(|| part(plugin.as_ref()));

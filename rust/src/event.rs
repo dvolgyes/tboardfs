@@ -65,6 +65,8 @@ pub(crate) enum Item<'a> {
         part: crate::mesh::Part,
         array: Array<'a>,
     },
+    Hparams(&'a [u8]),
+    Layout(Vec<u8>),
     Strings {
         tag: &'a str,
         kind: TextKind,
@@ -546,6 +548,39 @@ fn value<'a>(
             74 => read_metadata(wire.bytes()?, &mut plugin, &mut plugin_content)?,
             tag => wire.skip(tag, 0)?,
         }
+    }
+    if plugin.eq_ignore_ascii_case("hparams") || plugin.eq_ignore_ascii_case("hparams_keras") {
+        reserve_items(items, 2)?;
+        let scalar = match active {
+            Value::Scalar(value) => Some((value, Dtype::F32)),
+            Value::Tensor => tensor.scalar(),
+            _ => None,
+        };
+        if let Some((value, dtype)) = scalar {
+            items.push(Item::Scalar {
+                tag: name,
+                value,
+                dtype,
+            });
+        }
+        items.push(Item::Hparams(plugin_content));
+        return Ok(());
+    }
+    if plugin.eq_ignore_ascii_case("custom_scalars") {
+        if !matches!(active, Value::Tensor) || tensor.strings == 0 {
+            return Ok(());
+        }
+        let mut parsed = None;
+        tensor.samples(tensor_fields, |_, data| {
+            if parsed.is_none() {
+                parsed = crate::custom_scalars::parse(data);
+            }
+        })?;
+        if let Some(layout) = parsed {
+            reserve_items(items, 1)?;
+            items.push(Item::Layout(layout));
+        }
+        return Ok(());
     }
     if plugin.eq_ignore_ascii_case("mesh") || plugin.eq_ignore_ascii_case("meshes") {
         if !matches!(active, Value::Tensor) {
