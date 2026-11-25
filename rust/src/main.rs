@@ -3,6 +3,7 @@ mod histogram;
 mod mount;
 mod pr_curve;
 mod record;
+mod scalar;
 mod source;
 mod table;
 mod tensor;
@@ -53,8 +54,18 @@ struct Args {
     mountpoint: PathBuf,
     #[arg(short = 'j', long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(1..=64))]
     index_workers: u8,
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=20))]
+    step_digits: u8,
     #[arg(short, long, help = "Include exact TFRecord frames under raw/")]
     raw: bool,
+    #[arg(
+        short = 'S',
+        long,
+        default_value = "json,tsv",
+        value_name = "LIST",
+        help = "Replace formats for scalar tables: json,tsv,csv,npz"
+    )]
+    scalar_format: Formats,
     #[arg(
         short = 'H',
         long,
@@ -83,12 +94,18 @@ fn run(args: Args) -> io::Result<()> {
         ));
     }
     let root = source::Root::new(&source)?;
+    let mut scalars = args.scalar_format.0;
+    if scalars.is_empty() {
+        scalars.extend([Format::Json, Format::Tsv]);
+    }
     let mut histograms = args.histogram_format.0;
     if histograms.is_empty() {
         histograms.extend([Format::Json, Format::Tsv, Format::Npz]);
     }
     let options = view::Options {
         raw: args.raw,
+        scalars,
+        step_digits: args.step_digits.into(),
         histograms,
         pr_curve_npy: args.pr_curve_npy,
     };

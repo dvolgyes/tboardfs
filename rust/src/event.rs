@@ -4,6 +4,7 @@ use std::io;
 
 use quick_protobuf::{BytesReader, Error, Result};
 
+use crate::scalar::Dtype;
 use crate::text::Strings;
 
 #[path = "tensor_fallback.rs"]
@@ -28,6 +29,7 @@ pub(crate) enum Item<'a> {
     Scalar {
         tag: &'a str,
         value: Number,
+        dtype: Dtype,
     },
     Media {
         kind: Media,
@@ -457,7 +459,11 @@ fn value<'a>(
     match active {
         Value::Scalar(value) => {
             reserve_items(items, 1)?;
-            items.push(Item::Scalar { tag: name, value });
+            items.push(Item::Scalar {
+                tag: name,
+                value,
+                dtype: Dtype::F32,
+            });
         }
         Value::Image(Some(data)) | Value::Audio(Some(data)) if !data.is_empty() => {
             let kind = if matches!(active, Value::Image(_)) {
@@ -512,9 +518,13 @@ fn value<'a>(
             }
         }
         Value::Tensor if plugin.eq_ignore_ascii_case("scalars") => {
-            if let Some(value) = tensor.number(false) {
+            if let Some((value, dtype)) = tensor.scalar() {
                 reserve_items(items, 1)?;
-                items.push(Item::Scalar { tag: name, value });
+                items.push(Item::Scalar {
+                    tag: name,
+                    value,
+                    dtype,
+                });
             }
         }
         Value::Histogram => {
@@ -542,9 +552,13 @@ fn value<'a>(
             }
         }
         Value::Tensor if plugin.is_empty() || tensor_plugin(plugin) => {
-            if let Some(value) = plugin.is_empty().then(|| tensor.number(true)).flatten() {
+            if let Some((value, dtype)) = plugin.is_empty().then(|| tensor.scalar()).flatten() {
                 reserve_items(items, 1)?;
-                items.push(Item::Scalar { tag: name, value });
+                items.push(Item::Scalar {
+                    tag: name,
+                    value,
+                    dtype,
+                });
             } else if let Some(array) = tensor.array(tensor_fields, generated_budget, None)? {
                 reserve_items(items, 1)?;
                 items.push(Item::Tensor { tag: name, array });
@@ -1041,11 +1055,8 @@ impl<'a> Tensor<'a> {
         Ok(Some(data))
     }
 
-    fn number(&self, strict: bool) -> Option<Number> {
-        if self.shape.unknown_rank
-            || self.shape.not_singleton
-            || (strict && self.shape.rank > MAX_NUMPY_RANK)
-        {
+    fn scalar(&self) -> Option<(Number, Dtype)> {
+        if self.shape.unknown_rank || self.shape.not_singleton || self.shape.rank > MAX_NUMPY_RANK {
             return None;
         }
         let (index, width) = match self.dtype {
@@ -1064,9 +1075,7 @@ impl<'a> Tensor<'a> {
         };
         let raw = if self.content.is_empty() {
             let repeated = self.numbers[index];
-            if repeated.count > 1
-                || (strict && (repeated.count == 0 || !fits_repeated(self.dtype, repeated.first)))
-            {
+            if repeated.count != 1 || !fits_repeated(self.dtype, repeated.first) {
                 return None;
             }
             repeated.first
@@ -1078,7 +1087,7 @@ impl<'a> Tensor<'a> {
             raw[..width].copy_from_slice(self.content);
             u64::from_le_bytes(raw)
         };
-        Some(match self.dtype {
+        let value = match self.dtype {
             1 => Number::Float(f32::from_bits(raw as u32) as f64),
             2 => Number::Float(f64::from_bits(raw)),
             3 | 13 => Number::Int(raw as i32 as i64),
@@ -1093,7 +1102,8 @@ impl<'a> Tensor<'a> {
             22 => Number::Uint(raw as u32 as u64),
             23 => Number::Uint(raw),
             _ => unreachable!(),
-        })
+        };
+        Some((value, Dtype::tensor(self.dtype)?))
     }
     fn histogram(&self, fields: &'a [u8], bucket_budget: usize) -> Result<Option<Vec<[f64; 3]>>> {
         if self.shape.unknown_rank
@@ -1384,7 +1394,7 @@ fn number(dtype: u32, raw: u64) -> Number {
     }
 }
 
-fn half(raw: u16) -> f64 {
+pub(crate) fn half(raw: u16) -> f64 {
     let fraction = (raw & 0x03ff) as u32;
     let exponent = u32::from((raw >> 10) & 31);
     let sign = u32::from(raw & 0x8000) << 16;
@@ -1451,6 +1461,7 @@ mod tests {
             Item::Scalar {
                 tag,
                 value: Number::Float(number),
+                dtype: Dtype::F32,
             } => {
                 assert_eq!(tag, "loss");
                 assert_eq!(number, 1.25);
@@ -2067,7 +2078,15 @@ mod tests {
                 (65_535, [Item::PrCurve { array, .. }]) => {
                     assert_eq!(array.number(0), Number::Uint(65_535));
                 }
-                (65_536, [Item::Fallback { plugin: "pr_curves", .. }]) => {}
+                (
+                    65_536,
+                    [
+                        Item::Fallback {
+                            plugin: "pr_curves",
+                            ..
+                        },
+                    ],
+                ) => {}
                 _ => panic!("expected only the representable uint16 value"),
             }
         }

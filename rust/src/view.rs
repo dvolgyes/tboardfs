@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write;
@@ -13,6 +14,7 @@ use crate::event::{self, Cell, Item, Media, Number, TextKind};
 use crate::histogram::{self, Observation};
 use crate::pr_curve;
 use crate::record;
+use crate::scalar::{self, Dtype, Dtypes, Row};
 use crate::source::{Root, Shard, Source};
 use crate::table::{self, Format};
 use crate::tensor;
@@ -124,8 +126,8 @@ impl Dir {
         self.0.insert(name, Entry::File(content));
     }
 
-    fn step_bytes(&mut self, step: i64, ext: &str, bytes: Vec<u8>) {
-        self.store_file(format!("{step:06}.{ext}"), Content::Bytes(bytes), true);
+    fn step_bytes(&mut self, step: &str, ext: &str, bytes: Vec<u8>) {
+        self.store_file(format!("{step}.{ext}"), Content::Bytes(bytes), true);
     }
 }
 
@@ -265,20 +267,61 @@ fn audio_ext(data: &[u8]) -> &'static str {
     }
 }
 
-struct Row {
-    step: i64,
-    time: f64,
-    relative: f64,
-    value: Number,
+struct Series {
+    rows: Vec<Row>,
+    dtypes: Dtypes,
+    shard: usize,
+    from: usize,
+    shard_dtype: Dtype,
+    mixed: bool,
+}
+
+impl Series {
+    fn new(row: Row, dtype: Dtype, shard: usize) -> Self {
+        Self {
+            rows: vec![row],
+            dtypes: Dtypes::default(),
+            shard,
+            from: 0,
+            shard_dtype: dtype,
+            mixed: false,
+        }
+    }
+
+    fn push(&mut self, row: Row, dtype: Dtype, shard: usize) {
+        if self.shard != shard {
+            self.finish_shard();
+            self.shard = shard;
+            self.from = self.rows.len();
+            self.shard_dtype = dtype;
+            self.mixed = false;
+        }
+        self.mixed |= self.shard_dtype != dtype;
+        self.rows.push(row);
+    }
+
+    fn finish_shard(&mut self) {
+        let dtype = if self.mixed {
+            for row in &mut self.rows[self.from..] {
+                row.value = Dtype::F64.cast(row.value);
+            }
+            Dtype::F64
+        } else {
+            self.shard_dtype
+        };
+        self.dtypes.add(dtype);
+    }
 }
 
 pub(crate) struct Options {
     pub raw: bool,
+    pub scalars: Vec<Format>,
+    pub step_digits: usize,
     pub histograms: Vec<Format>,
     pub pr_curve_npy: bool,
 }
 
-type Scalars = BTreeMap<String, Vec<Row>>;
+type Scalars = BTreeMap<String, Series>;
 type Histograms = BTreeMap<String, BTreeMap<i64, Vec<Observation>>>;
 type Markers = BTreeMap<String, BTreeMap<i64, Option<i64>>>;
 type Fallbacks = BTreeMap<(&'static str, Option<String>, String, i64), Vec<u8>>;
@@ -298,8 +341,8 @@ pub(crate) fn index(
     options: &Options,
 ) -> io::Result<Dir> {
     let mut index = Index::default();
-    for shard in shards {
-        index_shard(root, shard, pool, options, &mut index).map_err(|err| {
+    for (ordinal, shard) in shards.iter().enumerate() {
+        index_shard(root, shard, ordinal, pool, options, &mut index).map_err(|err| {
             io::Error::new(err.kind(), format!("{}: {err}", shard.path.display()))
         })?;
     }
@@ -311,16 +354,24 @@ pub(crate) fn index(
     } = index;
     let markers = markers(&mut scalars);
     if !scalars.is_empty() {
-        write_scalars(dir.dir("scalars".into()), scalars, &markers);
+        write_scalars(
+            dir.dir("scalars".into()),
+            scalars,
+            &markers,
+            &options.scalars,
+        )?;
     }
-    write_histograms(&mut dir, histograms, &markers, &options.histograms)?;
+    let digits = options.step_digits;
+    write_histograms(&mut dir, histograms, &markers, &options.histograms, digits)?;
     for ((tab, plugin, tag, step), json) in fallbacks {
         let tab = dir.dir(tab.into());
         let parent = match plugin {
             Some(plugin) => tab.dir(plugin),
             None => tab,
         };
-        parent.tag(&tag).step_bytes(step, "json", json);
+        parent
+            .tag(&tag)
+            .step_bytes(&format!("{step:0digits$}"), "json", json);
     }
     Ok(dir)
 }
@@ -328,6 +379,7 @@ pub(crate) fn index(
 fn index_shard(
     root: &Root,
     shard: &Shard,
+    shard_id: usize,
     pool: &ThreadPool,
     options: &Options,
     index: &mut Index,
@@ -336,6 +388,7 @@ fn index_shard(
     let mut first = None;
     let mut malformed = 0;
     let name = part(shard.path.file_name().expect("event file name"));
+    let digits = options.step_digits;
     record::scan(&source.file, source.len, |batch| {
         batch.decode(
             pool,
@@ -360,6 +413,8 @@ fn index_shard(
                 };
                 let step = event.step;
                 let time = event.wall_time;
+                let step_stem = OnceCell::new();
+                let stem = || step_stem.get_or_init(|| format!("{step:0digits$}")).as_str();
                 if first.is_none() && event.has_values {
                     first = Some(time);
                 }
@@ -367,7 +422,7 @@ fn index_shard(
                 let mut media_names = std::collections::BTreeSet::new();
                 for item in event.items {
                     match item {
-                        Item::Scalar { tag, value } if supported_tag(tag) => {
+                        Item::Scalar { tag, value, dtype } if supported_tag(tag) => {
                             let row = Row {
                                 step,
                                 time,
@@ -375,9 +430,9 @@ fn index_shard(
                                 value,
                             };
                             if let Some(rows) = index.scalars.get_mut(tag) {
-                                rows.push(row);
+                                rows.push(row, dtype, shard_id);
                             } else {
-                                index.scalars.insert(tag.to_owned(), vec![row]);
+                                index.scalars.insert(tag.to_owned(), Series::new(row, dtype, shard_id));
                             }
                         }
                         Item::Media {
@@ -393,7 +448,7 @@ fn index_shard(
                                 Media::Audio => "audio",
                                 Media::Image | Media::Video => "videos",
                             };
-                            let mut name = format!("{step:06}");
+                            let mut name = format!("{step:0digits$}");
                             let suffix = sample.map(|(sample, count)| {
                                 (
                                     sample,
@@ -431,10 +486,10 @@ fn index_shard(
                         Item::PrCurve { tag, array } if supported_tag(tag) => {
                             let dir = index.dir.dir("pr_curves".into()).tag(tag);
                             for (format, bytes) in pr_curve::render(&array)? {
-                                dir.step_bytes(step, format.ext(), bytes);
+                                dir.step_bytes(stem(), format.ext(), bytes);
                             }
                             if options.pr_curve_npy {
-                                dir.step_bytes(step, "npy", array.npy()?);
+                                dir.step_bytes(stem(), "npy", array.npy()?);
                             }
                         }
                         Item::Tensor { tag, array } if supported_tag(tag) => {
@@ -448,12 +503,12 @@ fn index_shard(
                             };
                             let dir = index.dir.dir("tensors".into()).tag(tag);
                             if let Some(json) = json {
-                                dir.step_bytes(step, "json", json);
+                                dir.step_bytes(stem(), "json", json);
                             } else {
                                 eprintln!("tboardfs-rust: tensor {tag:?} at step {step} exceeds the nested JSON array limit");
                             }
                             dir.store_file(
-                                format!("{step:06}.npy"),
+                                format!("{}.npy", stem()),
                                 Content::Npy(Box::new(Npy { header, body })),
                                 true,
                             );
@@ -468,10 +523,10 @@ fn index_shard(
                             match kind {
                                 TextKind::PrCurve => {
                                     for (format, bytes) in pr_curve::render_strings(&array)? {
-                                        dir.step_bytes(step, format.ext(), bytes);
+                                        dir.step_bytes(stem(), format.ext(), bytes);
                                     }
                                     if options.pr_curve_npy {
-                                        dir.step_bytes(step, "npy", array.npy()?);
+                                        dir.step_bytes(stem(), "npy", array.npy()?);
                                     }
                                 }
                                 TextKind::Text | TextKind::Tensor => {
@@ -483,13 +538,13 @@ fn index_shard(
                                             |i| Cell::Text(array.cell(i)),
                                         )?;
                                         if let Some(json) = json {
-                                            dir.step_bytes(step, "json", json);
+                                            dir.step_bytes(stem(), "json", json);
                                         }
                                     }
                                     if matches!(kind, TextKind::Text) {
-                                        dir.step_bytes(step, "txt", array.markdown());
+                                        dir.step_bytes(stem(), "txt", array.markdown());
                                     } else {
-                                        dir.step_bytes(step, "npy", array.npy()?);
+                                        dir.step_bytes(stem(), "npy", array.npy()?);
                                     }
                                 }
                             }
@@ -518,8 +573,12 @@ fn index_shard(
 
 fn markers(series: &mut Scalars) -> Markers {
     let mut markers = Markers::new();
-    for (tag, rows) in series {
-        rows.sort_by_key(|row| row.step);
+    for (tag, series) in series {
+        series.finish_shard();
+        let rows = &mut series.rows;
+        if !rows.is_sorted_by_key(|row| row.step) {
+            rows.sort_by_key(|row| row.step);
+        }
         let scope = if tag == "epoch" {
             Some("")
         } else {
@@ -555,10 +614,12 @@ fn write_histograms(
     histograms: Histograms,
     markers: &Markers,
     formats: &[Format],
+    digits: usize,
 ) -> io::Result<()> {
     for (tag, steps) in histograms {
         let epoch = epochs(markers, &tag);
         for (step, observations) in steps {
+            let stem = format!("{step:0digits$}");
             for (kind, columns) in ["histograms", "distributions"]
                 .into_iter()
                 .zip(histogram::tables(step, epoch(step), &observations))
@@ -566,7 +627,7 @@ fn write_histograms(
                 let dir = dir.dir(kind.into()).tag(&tag);
                 for &format in formats {
                     dir.file(
-                        format!("{step:06}.{}", format.ext()),
+                        format!("{stem}.{}", format.ext()),
                         Content::Bytes(table::render(&columns, format)?),
                     );
                 }
@@ -576,14 +637,12 @@ fn write_histograms(
     Ok(())
 }
 
-fn write_scalars(dir: &mut Dir, series: Scalars, markers: &Markers) {
-    let [
-        mut epoch_buf,
-        mut step_buf,
-        mut time_buf,
-        mut relative_buf,
-        mut value_buf,
-    ] = std::array::from_fn(|_| String::new());
+fn write_scalars(
+    dir: &mut Dir,
+    series: Scalars,
+    markers: &Markers,
+    formats: &[Format],
+) -> io::Result<()> {
     for (tag, rows) in series {
         let epoch = epochs(markers, &tag);
         let (parent, leaf) = tag
@@ -594,28 +653,15 @@ fn write_scalars(dir: &mut Dir, series: Scalars, markers: &Markers) {
             None => &mut *dir,
         };
         let name = part(leaf.as_ref());
-        let mut json = String::from("[\n");
-        let mut tsv = String::from("epoch\tstep\twall_time\trelative_time\tvalue\n");
-        for (index, row) in rows.iter().enumerate() {
-            let (json_epoch, tsv_epoch) = cells(&mut epoch_buf, epoch(row.step).map(Number::Int));
-            let (step, _) = cells(&mut step_buf, Some(Number::Int(row.step)));
-            let (json_time, tsv_time) = cells(&mut time_buf, Some(Number::Float(row.time)));
-            let (json_relative, tsv_relative) =
-                cells(&mut relative_buf, Some(Number::Float(row.relative)));
-            let (json_value, tsv_value) = cells(&mut value_buf, Some(row.value));
-            let end = if index + 1 == rows.len() { "" } else { "," };
-            writeln!(json, "  {{\"epoch\":{json_epoch},\"step\":{step},\"wall_time\":{json_time},\"relative_time\":{json_relative},\"value\":{json_value}}}{end}")
-                .expect("formatting a string");
-            writeln!(
-                tsv,
-                "{tsv_epoch}\t{step}\t{tsv_time}\t{tsv_relative}\t{tsv_value}"
-            )
-            .expect("formatting a string");
+        let dtype = rows.dtypes.common();
+        for &format in formats {
+            parent.file(
+                format!("{name}.{}", format.ext()),
+                Content::Bytes(scalar::render(&rows.rows, dtype, &epoch, format)?),
+            );
         }
-        json.push_str("]\n");
-        parent.file(format!("{name}.json"), Content::Bytes(json.into_bytes()));
-        parent.file(format!("{name}.tsv"), Content::Bytes(tsv.into_bytes()));
     }
+    Ok(())
 }
 
 fn epoch_id(value: Number) -> Option<i64> {
@@ -627,24 +673,6 @@ fn epoch_id(value: Number) -> Option<i64> {
         }
         _ => None,
     }
-}
-
-fn cells(buf: &mut String, value: Option<Number>) -> (&str, &str) {
-    buf.clear();
-    match value {
-        Some(Number::Int(value)) => write!(buf, "{value}"),
-        Some(Number::Uint(value)) => write!(buf, "{value}"),
-        Some(Number::Float(value)) if value.is_finite() => write!(buf, "{value:?}"),
-        Some(Number::Bool(true)) => return ("true", "True"),
-        Some(Number::Bool(false)) => return ("false", "False"),
-        Some(Number::Float(value)) if value.is_infinite() && value.is_sign_positive() => {
-            return ("\"Infinity\"", "inf");
-        }
-        Some(Number::Float(value)) if value.is_infinite() => return ("\"-Infinity\"", "-inf"),
-        _ => return ("null", "nan"),
-    }
-    .expect("formatting a string");
-    (buf, buf)
 }
 
 pub(crate) fn run_name(path: &Path) -> impl Iterator<Item = String> + '_ {

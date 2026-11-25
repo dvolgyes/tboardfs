@@ -103,7 +103,7 @@ RUSTFLAGS="-Ctarget-feature=+crt-static" \
 The static executable still needs kernel FUSE support and `fusermount3`.
 
 - Encoded images and video clips retain their original bytes, and GIF images appear under `videos/`.
-- Scalar rows appear in JSON and TSV, with epochs from scalar markers.
+- Scalar tables default to JSON and TSV, with epochs from scalar markers and optional CSV and NPZ via `--scalar-format`.
 - Legacy audio summaries and TensorFlow 2 clip tensors expose the original audio bytes under `audio/`.
 - Ordinary numeric and string tensors expose JSON and NPY with their shape and dtype.
 - Text summaries expose the original decoded text or a Markdown preview, with a JSON companion for tables.
@@ -112,6 +112,7 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Precision-recall curves expose JSON and TSV, with the original NPY array available through `--pr-curve-npy`.
 - Tensors without a usable typed view retain their TensorBoard plugin payload as JSON within the event export limit.
 - Use `--raw` to expose exact TFRecord frames, including records with no typed export.
+- Use `--step-digits` to set the minimum width of per-step file names, not raw TFRecord offsets.
 - The mount starts indexing the newest run in a background thread and uses four parser workers by default
   (`--index-workers N`).
 - The mount reads a snapshot of regular event files from the source filesystem and does not follow source symlinks or
