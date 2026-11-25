@@ -106,6 +106,12 @@ Run `fusermount3 -u mnt-rust` from another terminal to stop the foreground mount
 - The prototype requires Linux 5.6 or later and rejects corrupt, incomplete, or oversized TFRecords within the affected
   run.
 
+The mount formats shared scalar values once for JSON and TSV while preserving each format's representation of missing
+and nonfinite values.
+
+The separate `tboardfs-rust-dummy` branch contains a synthetic FUSE benchmark with the same paths and a fixed 20 KiB
+payload per file.
+
 ## Filesystem Mode
 
 ```bash

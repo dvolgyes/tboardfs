@@ -281,6 +281,13 @@ fn write_scalars(dir: &mut Dir, mut series: BTreeMap<String, Vec<Row>>) {
             );
         }
     }
+    let [
+        mut epoch_buf,
+        mut step_buf,
+        mut time_buf,
+        mut relative_buf,
+        mut value_buf,
+    ] = std::array::from_fn(|_| String::new());
     for (tag, rows) in series {
         let scoped = tag.split('/').next().and_then(|head| markers.get(head));
         let global = markers.get("");
@@ -302,19 +309,18 @@ fn write_scalars(dir: &mut Dir, mut series: BTreeMap<String, Vec<Row>>) {
         let mut json = String::from("[\n");
         let mut tsv = String::from("epoch\tstep\twall_time\trelative_time\tvalue\n");
         for (index, row) in rows.iter().enumerate() {
-            let epoch = epoch(row.step);
+            let (json_epoch, tsv_epoch) = cells(&mut epoch_buf, epoch(row.step).map(Number::Int));
+            let (step, _) = cells(&mut step_buf, Some(Number::Int(row.step)));
+            let (json_time, tsv_time) = cells(&mut time_buf, Some(Number::Float(row.time)));
+            let (json_relative, tsv_relative) =
+                cells(&mut relative_buf, Some(Number::Float(row.relative)));
+            let (json_value, tsv_value) = cells(&mut value_buf, Some(row.value));
             let end = if index + 1 == rows.len() { "" } else { "," };
-            writeln!(json, "  {{\"epoch\":{},\"step\":{},\"wall_time\":{},\"relative_time\":{},\"value\":{}}}{end}",
-                Cell(epoch.map(Number::Int), true), row.step, Cell(Some(Number::Float(row.time)), true),
-                Cell(Some(Number::Float(row.relative)), true), Cell(Some(row.value), true)).expect("formatting a string");
+            writeln!(json, "  {{\"epoch\":{json_epoch},\"step\":{step},\"wall_time\":{json_time},\"relative_time\":{json_relative},\"value\":{json_value}}}{end}")
+                .expect("formatting a string");
             writeln!(
                 tsv,
-                "{}\t{}\t{}\t{}\t{}",
-                Cell(epoch.map(Number::Int), false),
-                row.step,
-                Cell(Some(Number::Float(row.time)), false),
-                Cell(Some(Number::Float(row.relative)), false),
-                Cell(Some(row.value), false)
+                "{tsv_epoch}\t{step}\t{tsv_time}\t{tsv_relative}\t{tsv_value}"
             )
             .expect("formatting a string");
         }
@@ -335,27 +341,22 @@ fn epoch_id(value: Number) -> Option<i64> {
     }
 }
 
-struct Cell(Option<Number>, bool);
-
-impl std::fmt::Display for Cell {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.0 {
-            Some(Number::Int(value)) => value.fmt(out),
-            Some(Number::Uint(value)) => value.fmt(out),
-            Some(Number::Bool(value)) if self.1 => value.fmt(out),
-            Some(Number::Bool(value)) => out.write_str(if value { "True" } else { "False" }),
-            Some(Number::Float(value)) if value.is_finite() => std::fmt::Debug::fmt(&value, out),
-            Some(Number::Float(value)) if value.is_infinite() => {
-                out.write_str(match (value.is_sign_positive(), self.1) {
-                    (true, true) => "\"Infinity\"",
-                    (false, true) => "\"-Infinity\"",
-                    (true, false) => "inf",
-                    (false, false) => "-inf",
-                })
-            }
-            _ => out.write_str(if self.1 { "null" } else { "nan" }),
+fn cells(buf: &mut String, value: Option<Number>) -> (&str, &str) {
+    buf.clear();
+    match value {
+        Some(Number::Int(value)) => write!(buf, "{value}"),
+        Some(Number::Uint(value)) => write!(buf, "{value}"),
+        Some(Number::Float(value)) if value.is_finite() => write!(buf, "{value:?}"),
+        Some(Number::Bool(true)) => return ("true", "True"),
+        Some(Number::Bool(false)) => return ("false", "False"),
+        Some(Number::Float(value)) if value.is_infinite() && value.is_sign_positive() => {
+            return ("\"Infinity\"", "inf");
         }
+        Some(Number::Float(value)) if value.is_infinite() => return ("\"-Infinity\"", "-inf"),
+        _ => return ("null", "nan"),
     }
+    .expect("formatting a string");
+    (buf, buf)
 }
 
 pub(crate) fn run_name(path: &Path) -> impl Iterator<Item = String> + '_ {
