@@ -107,6 +107,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Legacy audio summaries and TensorFlow 2 clip tensors expose the original audio bytes under `audio/`.
 - Ordinary numeric and string tensors expose JSON and NPY with their shape and dtype.
 - Text summaries expose the original decoded text or a Markdown preview, with a JSON companion for tables.
+- Recognized files embedded in tensor values retain their original bytes under `tensors/`.
+- Embedded files use an `.embedded` suffix before the extension when a generated tensor view has the same name.
 - Histogram bucket and percentile tables default to JSON, TSV, and NPZ, with a comma-separated `--histogram-format`
   selection from `json,tsv,npz,csv`.
 - Precision-recall curves expose JSON and TSV, with the original NPY array available through `--pr-curve-npy`.

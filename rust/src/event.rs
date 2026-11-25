@@ -13,6 +13,7 @@ mod fallback;
 const MAX_ITEMS: usize = 65_536;
 const MAX_GROUP_DEPTH: u8 = 16;
 const DT_STRING: u32 = 7;
+pub(crate) const LARGE_TENSOR: usize = 1024;
 const MAX_REPEATED_TENSOR_BYTES: usize = 1024;
 const MAX_PR_EVENT_CELLS: usize = 65_536;
 const MAX_NUMPY_RANK: usize = 64;
@@ -73,6 +74,7 @@ pub(crate) enum Media {
     Image,
     Audio,
     Video,
+    Embedded { packed_float: bool },
 }
 
 impl Media {
@@ -566,8 +568,12 @@ fn value<'a>(
         }
         _ => {}
     }
-    if items.len() == before {
-        let has_tensor = matches!(active, Value::Tensor);
+    let has_tensor = matches!(active, Value::Tensor);
+    let typed = items.len() != before;
+    if has_tensor {
+        tensor.embedded(tensor_fields, plugin, name, ordinal, items)?;
+    }
+    if !typed {
         let plugin = match plugin {
             "" if has_tensor && tensor.dtype != DT_STRING => "tensors",
             "" if has_tensor && tensor.strings != 0 => "text",
@@ -598,6 +604,41 @@ fn value<'a>(
 
 fn tensor_plugin(plugin: &str) -> bool {
     plugin.eq_ignore_ascii_case("tensors") || plugin.eq_ignore_ascii_case("tensor")
+}
+
+fn is_graph_plugin(plugin: &str) -> bool {
+    [
+        "graph_keras_model",
+        "graph_run_metadata",
+        "graph_run_metadata_graph",
+        "graph_tagged_run_metadata",
+    ]
+    .into_iter()
+    .any(|name| plugin.eq_ignore_ascii_case(name))
+}
+
+pub(crate) fn plugin_tab(plugin: &str) -> &'static str {
+    [
+        ("custom_scalars", "custom_scalars"),
+        ("histograms", "histograms"),
+        ("hparams", "hparams"),
+        ("hparams_keras", "hparams"),
+        ("mesh", "meshes"),
+        ("meshes", "meshes"),
+        ("pr_curve", "pr_curves"),
+        ("pr_curves", "pr_curves"),
+        ("profile", "profile"),
+        ("projector", "projector"),
+        ("scalars", "scalars"),
+        ("tensor", "tensors"),
+        ("tensors", "tensors"),
+        ("text", "text"),
+        ("video", "videos"),
+        ("videos", "videos"),
+    ]
+    .into_iter()
+    .find(|(name, _)| plugin.eq_ignore_ascii_case(name))
+    .map_or("plugins", |(_, tab)| tab)
 }
 
 fn encoded_blob(data: &[u8]) -> Result<Option<&[u8]>> {
@@ -824,6 +865,7 @@ struct Tensor<'a> {
     numbers: [Repeated; 8],
     strings: usize,
     not_image_envelope: bool,
+    other_numbers: bool,
 }
 
 impl<'a> Tensor<'a> {
@@ -842,6 +884,21 @@ impl<'a> Tensor<'a> {
                         self.not_image_envelope |= !image_signature(data);
                     }
                     self.strings += 1;
+                }
+                90 | 98 | 114 | 122 | 146 => {
+                    self.other_numbers |= !wire.bytes()?.is_empty();
+                }
+                88 | 96 => {
+                    self.other_numbers = true;
+                    wire.varint()?;
+                }
+                93 => {
+                    self.other_numbers = true;
+                    wire.fixed32()?;
+                }
+                97 => {
+                    self.other_numbers = true;
+                    wire.fixed64()?;
                 }
                 _ => {
                     let (index, encoding) = match tag >> 3 {
@@ -1268,6 +1325,55 @@ impl<'a> Tensor<'a> {
         Ok(Some(buckets))
     }
 
+    fn embedded(
+        &self,
+        fields: &'a [u8],
+        plugin: &str,
+        name: &'a str,
+        ordinal: usize,
+        items: &mut Vec<Item<'a>>,
+    ) -> Result<()> {
+        if (self.strings == 0 && self.content.len() < LARGE_TENSOR && self.dtype != 4)
+            || Media::plugin(plugin).is_some()
+            || is_graph_plugin(plugin)
+            || !matches!(plugin_tab(plugin), "plugins" | "tensors")
+        {
+            return Ok(());
+        }
+        if self.content.is_empty() {
+            reserve_items(items, self.strings)?;
+            self.samples(fields, |index, data| {
+                items.push(media_item(
+                    Media::Embedded {
+                        packed_float: false,
+                    },
+                    name,
+                    data,
+                    (self.strings > 1).then_some((index, self.strings)),
+                    ordinal,
+                ));
+            })?;
+        } else {
+            let packed_float = self.dtype == 1
+                && self.strings == 0
+                && (1..=MAX_NUMPY_RANK).contains(&self.shape.rank)
+                && !self.shape.unknown_rank
+                && !self.other_numbers
+                && self.numbers.iter().all(|r| r.count == 0)
+                && self.shape.dimensions().try_fold(4u64, u64::checked_mul)
+                    == Some(self.content.len() as u64);
+            reserve_items(items, 1)?;
+            items.push(media_item(
+                Media::Embedded { packed_float },
+                name,
+                self.content,
+                None,
+                ordinal,
+            ));
+        }
+        Ok(())
+    }
+
     fn media(
         &self,
         fields: &'a [u8],
@@ -1303,6 +1409,16 @@ impl<'a> Tensor<'a> {
             return Ok(kind != Media::Video);
         }
         reserve_items(items, total)?;
+        self.samples(fields, |index, data| {
+            if index >= skip && (index - skip) % stride == 0 {
+                let sample = (total > 1).then_some(((index - skip) / stride, total));
+                items.push(media_item(kind, name, data, sample, ordinal));
+            }
+        })?;
+        Ok(true)
+    }
+
+    fn samples(&self, fields: &'a [u8], mut sample: impl FnMut(usize, &'a [u8])) -> Result<()> {
         let mut values = Wire::new(fields);
         let mut index = 0;
         while let Some(tag) = values.next()? {
@@ -1316,15 +1432,11 @@ impl<'a> Tensor<'a> {
                     tensor.skip(field, 0)?;
                     continue;
                 }
-                let data = tensor.bytes()?;
-                if index >= skip && (index - skip) % stride == 0 {
-                    let sample = (total > 1).then_some(((index - skip) / stride, total));
-                    items.push(media_item(kind, name, data, sample, ordinal));
-                }
+                sample(index, tensor.bytes()?);
                 index += 1;
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
 

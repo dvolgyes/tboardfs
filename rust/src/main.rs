@@ -1,3 +1,5 @@
+mod embedded_archive;
+mod embedded_native;
 mod event;
 mod histogram;
 mod mount;

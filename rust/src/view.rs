@@ -19,6 +19,7 @@ use crate::source::{Root, Shard, Source};
 use crate::table::{self, Format};
 use crate::tensor;
 use crate::visual;
+use crate::{embedded_archive, embedded_native};
 
 pub(crate) enum Content {
     Bytes(Vec<u8>),
@@ -181,28 +182,14 @@ fn supported_tag(tag: &str) -> bool {
     tag.len() <= 16 * 1024 && tag.bytes().filter(|&byte| byte == b'/').take(128).count() < 128
 }
 
-fn plugin_tab(plugin: &str) -> &'static str {
-    [
-        ("custom_scalars", "custom_scalars"),
-        ("histograms", "histograms"),
-        ("hparams", "hparams"),
-        ("hparams_keras", "hparams"),
-        ("mesh", "meshes"),
-        ("meshes", "meshes"),
-        ("pr_curve", "pr_curves"),
-        ("pr_curves", "pr_curves"),
-        ("profile", "profile"),
-        ("projector", "projector"),
-        ("scalars", "scalars"),
-        ("tensor", "tensors"),
-        ("tensors", "tensors"),
-        ("text", "text"),
-        ("video", "videos"),
-        ("videos", "videos"),
-    ]
-    .into_iter()
-    .find(|(name, _)| plugin.eq_ignore_ascii_case(name))
-    .map_or("plugins", |(_, tab)| tab)
+fn embedded_ext(data: &[u8], packed_float: bool) -> Option<&'static str> {
+    if packed_float {
+        return Some("bin");
+    }
+    let ext = embedded_native::extension(data)
+        .or_else(|| embedded_archive::extension(data))
+        .unwrap_or_else(|| media_ext(data));
+    (data.len() >= event::LARGE_TENSOR || !matches!(ext, "bin" | "txt")).then_some(ext)
 }
 
 fn media_ext(data: &[u8]) -> &'static str {
@@ -332,6 +319,7 @@ struct Index {
     scalars: Scalars,
     histograms: Histograms,
     fallbacks: Fallbacks,
+    embedded: BTreeMap<String, BTreeMap<String, Span>>,
 }
 
 pub(crate) fn index(
@@ -351,6 +339,7 @@ pub(crate) fn index(
         mut scalars,
         histograms,
         fallbacks,
+        embedded,
     } = index;
     let markers = markers(&mut scalars);
     if !scalars.is_empty() {
@@ -372,6 +361,16 @@ pub(crate) fn index(
         parent
             .tag(&tag)
             .step_bytes(&format!("{step:0digits$}"), "json", json);
+    }
+    for (tag, files) in embedded {
+        let dir = dir.dir("tensors".into()).tag(&tag);
+        for (mut name, span) in files {
+            if matches!(dir.0.get(&name), Some(Entry::File(_))) {
+                let dot = name.rfind('.').expect("embedded file has an extension");
+                name.insert_str(dot, ".embedded");
+            }
+            dir.store_file(name, Content::Span(span), true);
+        }
     }
     Ok(dir)
 }
@@ -442,11 +441,19 @@ fn index_shard(
                             sample,
                             value_ordinal,
                         } if supported_tag(tag) => {
-                            let ext = media_ext(data);
-                            let tab = match kind {
-                                Media::Image if ext != "gif" => "images",
-                                Media::Audio => "audio",
-                                Media::Image | Media::Video => "videos",
+                            let (tab, ext) = if let Media::Embedded { packed_float } = kind {
+                                let Some(ext) = embedded_ext(data, packed_float) else {
+                                    continue;
+                                };
+                                ("tensors", ext)
+                            } else {
+                                let ext = media_ext(data);
+                                let tab = match kind {
+                                    Media::Image if ext != "gif" => "images",
+                                    Media::Audio => "audio",
+                                    _ => "videos",
+                                };
+                                (tab, ext)
                             };
                             let mut name = format!("{step:0digits$}");
                             let suffix = sample.map(|(sample, count)| {
@@ -462,11 +469,21 @@ fn index_shard(
                                 write!(name, "_v{value_ordinal}").expect("formatting a string");
                             }
                             write!(name, ".{ext}").expect("formatting a string");
-                            index.dir.dir(tab.into()).tag(tag).store_file(
-                                name,
-                                Content::Span(Span::payload(&source, &frame, data)),
-                                true,
-                            );
+                            let span = Span::payload(&source, &frame, data);
+                            if matches!(kind, Media::Embedded { .. }) {
+                                let files = if let Some(files) = index.embedded.get_mut(tag) {
+                                    files
+                                } else {
+                                    index.embedded.entry(tag.to_owned()).or_default()
+                                };
+                                files.insert(name, span);
+                            } else {
+                                index.dir.dir(tab.into()).tag(tag).store_file(
+                                    name,
+                                    Content::Span(span),
+                                    true,
+                                );
+                            }
                         }
                         Item::Histogram { tag, buckets }
                             if !buckets.is_empty() && supported_tag(tag) =>
@@ -550,7 +567,7 @@ fn index_shard(
                             }
                         }
                         Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
-                            let tab = plugin_tab(plugin);
+                            let tab = event::plugin_tab(plugin);
                             let plugin = (tab == "plugins").then(|| part(plugin.as_ref()));
                             index.fallbacks.insert((tab, plugin, tag.to_owned(), step), json);
                         }
