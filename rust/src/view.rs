@@ -25,19 +25,32 @@ use crate::visual;
 use crate::{embedded_archive, embedded_native};
 use crate::{keras_graph, run_metadata};
 
+mod epoch;
+
+use epoch::Projection;
+
 pub(crate) enum Content {
     Bytes(Vec<u8>),
     Derived(Arc<Source>, Vec<u8>),
     Span(Span),
     Npy(Box<Npy>),
+    Shared(Arc<Content>),
 }
 
 impl Content {
-    pub fn len(&self) -> u64 {
+    pub fn base(&self) -> &Self {
         match self {
+            Self::Shared(content) => content,
+            _ => self,
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        match self.base() {
             Self::Bytes(data) | Self::Derived(_, data) => data.len() as u64,
             Self::Span(span) => span.len,
             Self::Npy(file) => file.header.len() as u64 + file.body.len(),
+            Self::Shared(_) => unreachable!("resolved content"),
         }
     }
 }
@@ -80,11 +93,16 @@ impl NpyBody {
 }
 
 #[derive(Default)]
-pub(crate) struct Dir(pub BTreeMap<String, Entry>);
+pub(crate) struct Dir(pub BTreeMap<String, Entry>, Option<Box<str>>);
+
+pub(crate) struct Leaf {
+    pub content: Content,
+    projection: Projection,
+}
 
 pub(crate) enum Entry {
     Dir(Dir),
-    File(Content),
+    File(Leaf),
 }
 
 impl Dir {
@@ -111,11 +129,29 @@ impl Dir {
             .fold(self, |dir, name| dir.dir(part(name.as_ref())))
     }
 
+    fn step_tag(&mut self, tag: &str) -> &mut Self {
+        let dir = self.tag(tag);
+        if dir.1.is_none() {
+            dir.1 = Some(tag.into());
+        }
+        dir
+    }
+
     fn file(&mut self, name: String, content: Content) {
         self.store_file(name, content, false);
     }
 
     fn store_file(&mut self, name: String, content: Content, replace: bool) {
+        self.store_leaf(name, content, replace, Projection::None);
+    }
+
+    fn store_leaf(
+        &mut self,
+        name: String,
+        content: Content,
+        replace: bool,
+        projection: Projection,
+    ) {
         let collision = |name: &str| match self.0.get(name) {
             Some(Entry::Dir(_)) => true,
             Some(Entry::File(_)) => !replace,
@@ -130,11 +166,21 @@ impl Dir {
         } else {
             name
         };
-        self.0.insert(name, Entry::File(content));
+        self.0.insert(
+            name,
+            Entry::File(Leaf {
+                content,
+                projection,
+            }),
+        );
     }
 
-    fn step_bytes(&mut self, step: &str, ext: &str, bytes: Vec<u8>) {
-        self.store_file(format!("{step}.{ext}"), Content::Bytes(bytes), true);
+    fn step_file(&mut self, name: String, content: Content, replace: bool, step: i64) {
+        self.store_leaf(name, content, replace, Projection::Step(step));
+    }
+
+    fn step_bytes(&mut self, stem: &str, ext: &str, bytes: Vec<u8>, step: i64) {
+        self.step_file(format!("{stem}.{ext}"), Content::Bytes(bytes), true, step);
     }
 }
 
@@ -312,11 +358,25 @@ pub(crate) struct Options {
     pub step_digits: usize,
     pub histograms: Vec<Format>,
     pub pr_curve_npy: bool,
+    pub epoch_breakdown: bool,
 }
 
 type Scalars = BTreeMap<String, Series>;
 type Histograms = BTreeMap<String, BTreeMap<i64, Vec<Observation>>>;
-type Markers = BTreeMap<String, BTreeMap<i64, Option<i64>>>;
+type MarkerRows = BTreeMap<i64, Option<i64>>;
+
+#[derive(Default)]
+struct Markers {
+    global: Option<MarkerRows>,
+    scoped: BTreeMap<String, MarkerRows>,
+}
+
+impl Markers {
+    fn is_empty(&self) -> bool {
+        self.global.is_none() && self.scoped.is_empty()
+    }
+}
+
 type Fallbacks = BTreeMap<(&'static str, Option<String>, String, i64), Vec<u8>>;
 
 #[derive(Default)]
@@ -325,12 +385,13 @@ struct Index {
     scalars: Scalars,
     histograms: Histograms,
     fallbacks: Fallbacks,
-    embedded: BTreeMap<String, BTreeMap<String, Span>>,
+    embedded: BTreeMap<String, BTreeMap<String, (i64, Span)>>,
     graphs: Vec<Span>,
     meta_graphs: Vec<Span>,
     meshes: BTreeMap<(String, i64), mesh::Group>,
     hparams: Hparams,
     layout: Option<Vec<u8>>,
+    metadata: event::RunMetadata,
 }
 
 pub(crate) fn index(
@@ -356,8 +417,10 @@ pub(crate) fn index(
         meshes,
         hparams,
         layout,
+        metadata: _,
     } = index;
     let markers = markers(&mut scalars);
+    let breakdown = options.epoch_breakdown && !markers.is_empty();
     let metrics = scalars.iter().filter_map(|(tag, series)| {
         series
             .rows
@@ -378,6 +441,7 @@ pub(crate) fn index(
             scalars,
             &markers,
             &options.scalars,
+            breakdown,
         )?;
     }
     let digits = options.step_digits;
@@ -386,10 +450,10 @@ pub(crate) fn index(
     for ((tag, step), group) in meshes {
         match group.render() {
             Ok(files) if !files.is_empty() => {
-                let dir = dir.dir("meshes".into()).tag(&tag);
-                let step = format!("{step:0digits$}");
+                let dir = dir.dir("meshes".into()).step_tag(&tag);
+                let stem = format!("{step:0digits$}");
                 for (ext, bytes) in files {
-                    dir.step_bytes(&step, ext, bytes);
+                    dir.step_bytes(&stem, ext, bytes, step);
                 }
             }
             Ok(_) => {}
@@ -403,18 +467,21 @@ pub(crate) fn index(
             None => tab,
         };
         parent
-            .tag(&tag)
-            .step_bytes(&format!("{step:0digits$}"), "json", json);
+            .step_tag(&tag)
+            .step_bytes(&format!("{step:0digits$}"), "json", json, step);
     }
     for (tag, files) in embedded {
-        let dir = dir.dir("tensors".into()).tag(&tag);
-        for (mut name, span) in files {
+        let dir = dir.dir("tensors".into()).step_tag(&tag);
+        for (mut name, (step, span)) in files {
             if matches!(dir.0.get(&name), Some(Entry::File(_))) {
                 let dot = name.rfind('.').expect("embedded file has an extension");
                 name.insert_str(dot, ".embedded");
             }
-            dir.store_file(name, Content::Span(span), true);
+            dir.step_file(name, Content::Span(span), true, step);
         }
+    }
+    if breakdown {
+        epoch::add(&mut dir, &markers);
     }
     Ok(dir)
 }
@@ -486,6 +553,10 @@ fn index_shard(
                     malformed += 1;
                     return Ok(());
                 };
+                let event = index.metadata.resolve(frame.data, event).map_err(|_| {
+                    malformed += 1;
+                    io::Error::new(io::ErrorKind::InvalidData, "metadata replay failed")
+                })?;
                 let step = event.step;
                 let time = event.wall_time;
                 let step_stem = OnceCell::new();
@@ -495,6 +566,7 @@ fn index_shard(
                 }
                 let multiple = event.items.len() > 1;
                 let mut media_names = std::collections::BTreeSet::new();
+                let mut graph_names = std::collections::BTreeSet::new();
                 for item in event.items {
                     match item {
                         Item::Graph { meta, data } => {
@@ -505,8 +577,12 @@ fn index_shard(
                             };
                             files.push(Span::payload(&source, &frame, data));
                         }
-                        Item::GraphSummary { kind, tag, data } if supported_tag(tag) => {
-                            let dir = index.dir.dir("graphs".into()).tag(tag);
+                        Item::GraphSummary {
+                            kind,
+                            tag,
+                            data,
+                            value_ordinal,
+                        } if supported_tag(tag) => {
                             let (native, graph_ext, graph, profile) = match kind {
                                 GraphKind::Keras => ("json", "conceptual.pb", keras_graph::conceptual(data), None),
                                 GraphKind::Run { graph, profile } => {
@@ -515,11 +591,17 @@ fn index_shard(
                                     ("run_metadata.pb", "pb", graph, profile)
                                 }
                             };
+                            let dir = index.dir.dir("graphs".into()).step_tag(tag);
+                            let native_name = if graph_names.insert((tag, step, native)) {
+                                format!("{}.{native}", stem())
+                            } else {
+                                format!("{}_v{value_ordinal}.{native}", stem())
+                            };
                             let span = Span::payload(&source, &frame, data);
-                            dir.store_file(format!("{}.{native}", stem()), Content::Span(span), true);
+                            dir.step_file(native_name, Content::Span(span), true, step);
                             for (ext, bytes) in [(graph_ext, graph), ("run_metadata.pbtxt", profile)] {
                                 if let Some(bytes) = bytes {
-                                    dir.store_file(format!("{}.{ext}", stem()), Content::Derived(source.clone(), bytes), true);
+                                    dir.step_file(format!("{}.{ext}", stem()), Content::Derived(source.clone(), bytes), true, step);
                                 }
                             }
                         }
@@ -578,12 +660,13 @@ fn index_shard(
                                 } else {
                                     index.embedded.entry(tag.to_owned()).or_default()
                                 };
-                                files.insert(name, span);
+                                files.insert(name, (step, span));
                             } else {
-                                index.dir.dir(tab.into()).tag(tag).store_file(
+                                index.dir.dir(tab.into()).step_tag(tag).step_file(
                                     name,
                                     Content::Span(span),
                                     true,
+                                    step,
                                 );
                             }
                         }
@@ -603,12 +686,12 @@ fn index_shard(
                             steps.entry(step).or_default().push(observation);
                         }
                         Item::PrCurve { tag, array } if supported_tag(tag) => {
-                            let dir = index.dir.dir("pr_curves".into()).tag(tag);
+                            let dir = index.dir.dir("pr_curves".into()).step_tag(tag);
                             for (format, bytes) in pr_curve::render(&array)? {
-                                dir.step_bytes(stem(), format.ext(), bytes);
+                                dir.step_bytes(stem(), format.ext(), bytes, step);
                             }
                             if options.pr_curve_npy {
-                                dir.step_bytes(stem(), "npy", array.npy()?);
+                                dir.step_bytes(stem(), "npy", array.npy()?, step);
                             }
                         }
                         Item::Tensor { tag, array } if supported_tag(tag) => {
@@ -620,16 +703,17 @@ fn index_shard(
                                 }
                                 data => NpyBody::Bytes(data.into_owned()),
                             };
-                            let dir = index.dir.dir("tensors".into()).tag(tag);
+                            let dir = index.dir.dir("tensors".into()).step_tag(tag);
                             if let Some(json) = json {
-                                dir.step_bytes(stem(), "json", json);
+                                dir.step_bytes(stem(), "json", json, step);
                             } else {
                                 eprintln!("tboardfs-rust: tensor {tag:?} at step {step} exceeds the nested JSON array limit");
                             }
-                            dir.store_file(
+                            dir.step_file(
                                 format!("{}.npy", stem()),
                                 Content::Npy(Box::new(Npy { header, body })),
                                 true,
+                                step,
                             );
                         }
                         Item::Strings { tag, kind, array } if supported_tag(tag) => {
@@ -638,14 +722,14 @@ fn index_shard(
                                 TextKind::Tensor => "tensors",
                                 TextKind::PrCurve => "pr_curves",
                             };
-                            let dir = index.dir.dir(tab.into()).tag(tag);
+                            let dir = index.dir.dir(tab.into()).step_tag(tag);
                             match kind {
                                 TextKind::PrCurve => {
                                     for (format, bytes) in pr_curve::render_strings(&array)? {
-                                        dir.step_bytes(stem(), format.ext(), bytes);
+                                        dir.step_bytes(stem(), format.ext(), bytes, step);
                                     }
                                     if options.pr_curve_npy {
-                                        dir.step_bytes(stem(), "npy", array.npy()?);
+                                        dir.step_bytes(stem(), "npy", array.npy()?, step);
                                     }
                                 }
                                 TextKind::Text | TextKind::Tensor => {
@@ -657,13 +741,13 @@ fn index_shard(
                                             |i| Cell::Text(array.cell(i)),
                                         )?;
                                         if let Some(json) = json {
-                                            dir.step_bytes(stem(), "json", json);
+                                            dir.step_bytes(stem(), "json", json, step);
                                         }
                                     }
                                     if matches!(kind, TextKind::Text) {
-                                        dir.step_bytes(stem(), "txt", array.markdown());
+                                        dir.step_bytes(stem(), "txt", array.markdown(), step);
                                     } else {
-                                        dir.step_bytes(stem(), "npy", array.npy()?);
+                                        dir.step_bytes(stem(), "npy", array.npy()?, step);
                                     }
                                 }
                             }
@@ -671,11 +755,12 @@ fn index_shard(
                         Item::Mesh { tag, part, array } if supported_tag(&tag) => {
                             index.meshes.entry((tag, step)).or_default().push(part, array.into_owned());
                         }
-                        Item::Hparams(content) => index.hparams.add(content),
+                        Item::Hparams(content) => index.hparams.add(content.as_ref()),
                         Item::Layout(layout) => { index.layout.get_or_insert(layout); }
                         Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
-                            let tab = event::plugin_tab(plugin);
-                            let plugin = (tab == "plugins").then(|| part(plugin.as_ref()));
+                            let tab = event::plugin_tab(&plugin);
+                            let plugin = (tab == "plugins")
+                                .then(|| part(OsStr::new(plugin.as_ref())));
                             index.fallbacks.insert((tab, plugin, tag.to_owned(), step), json);
                         }
                         _ => {}
@@ -696,7 +781,7 @@ fn index_shard(
 }
 
 fn markers(series: &mut Scalars) -> Markers {
-    let mut markers = Markers::new();
+    let mut markers = Markers::default();
     for (tag, series) in series {
         series.finish_shard();
         let rows = &mut series.rows;
@@ -704,26 +789,30 @@ fn markers(series: &mut Scalars) -> Markers {
             rows.sort_by_key(|row| row.step);
         }
         let scope = if tag == "epoch" {
-            Some("")
+            Some(None)
         } else {
             tag.split_once('/')
-                .and_then(|(scope, name)| (name == "epoch").then_some(scope))
+                .and_then(|(scope, name)| (name == "epoch").then_some(Some(scope)))
         };
         if let Some(scope) = scope {
-            markers.insert(
-                scope.to_owned(),
-                rows.iter()
-                    .map(|row| (row.step, epoch_id(row.value)))
-                    .collect(),
-            );
+            let rows = rows
+                .iter()
+                .map(|row| (row.step, epoch_id(row.value)))
+                .collect();
+            if let Some(scope) = scope {
+                markers.scoped.insert(scope.into(), rows);
+            } else {
+                markers.global = Some(rows);
+            }
         }
     }
     markers
 }
 
 fn epochs<'a>(markers: &'a Markers, tag: &str) -> impl Fn(i64) -> Option<i64> + use<'a> {
-    let scoped = tag.split('/').next().and_then(|head| markers.get(head));
-    let global = markers.get("");
+    let head = tag.split_once('/').map_or(tag, |(head, _)| head);
+    let scoped = markers.scoped.get(head);
+    let global = markers.global.as_ref();
     move |step| {
         [scoped, global]
             .into_iter()
@@ -748,11 +837,13 @@ fn write_histograms(
                 .into_iter()
                 .zip(histogram::tables(step, epoch(step), &observations))
             {
-                let dir = dir.dir(kind.into()).tag(&tag);
+                let dir = dir.dir(kind.into()).step_tag(&tag);
                 for &format in formats {
-                    dir.file(
+                    dir.step_file(
                         format!("{stem}.{}", format.ext()),
                         Content::Bytes(table::render(&columns, format)?),
+                        false,
+                        step,
                     );
                 }
             }
@@ -766,6 +857,7 @@ fn write_scalars(
     series: Scalars,
     markers: &Markers,
     formats: &[Format],
+    breakdown: bool,
 ) -> io::Result<()> {
     for (tag, rows) in series {
         let epoch = epochs(markers, &tag);
@@ -778,10 +870,33 @@ fn write_scalars(
         };
         let name = part(leaf.as_ref());
         let dtype = rows.dtypes.common();
+        let ranges = if breakdown {
+            epoch::ranges(&rows.rows, &epoch)
+        } else {
+            BTreeMap::new()
+        };
         for &format in formats {
-            parent.file(
+            let content = Content::Bytes(scalar::render(&rows.rows, dtype, &epoch, format)?);
+            let projection = match ranges.first_key_value() {
+                None => Projection::None,
+                Some((&id, spans)) if spans.len() == 1 && spans[0] == (0..rows.rows.len()) => {
+                    Projection::Whole(id)
+                }
+                Some(_) => Projection::Slices(
+                    ranges
+                        .iter()
+                        .map(|(&id, spans)| {
+                            scalar::render_slice(&rows.rows, spans, dtype, id, format)
+                                .map(|bytes| (id, bytes))
+                        })
+                        .collect::<io::Result<_>>()?,
+                ),
+            };
+            parent.store_leaf(
                 format!("{name}.{}", format.ext()),
-                Content::Bytes(scalar::render(&rows.rows, dtype, &epoch, format)?),
+                content,
+                false,
+                projection,
             );
         }
     }

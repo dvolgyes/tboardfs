@@ -85,6 +85,20 @@ struct Args {
     histogram_format: Formats,
     #[arg(short = 'P', long, help = "Include original PR curve arrays as NPY")]
     pr_curve_npy: bool,
+    #[arg(
+        short = 'E',
+        long,
+        overrides_with = "no_epoch_breakdown",
+        help = "Include epoch views (default)"
+    )]
+    epoch_breakdown: bool,
+    #[arg(
+        short = 'e',
+        long,
+        overrides_with = "epoch_breakdown",
+        help = "Omit epoch views; keep canonical epoch columns"
+    )]
+    no_epoch_breakdown: bool,
 }
 
 fn run(args: Args) -> io::Result<()> {
@@ -117,6 +131,7 @@ fn run(args: Args) -> io::Result<()> {
         step_digits: args.step_digits.into(),
         histograms,
         pr_curve_npy: args.pr_curve_npy,
+        epoch_breakdown: !args.no_epoch_breakdown,
     };
     mount::mount(root, &mountpoint, args.index_workers.into(), options)
 }

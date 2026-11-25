@@ -78,7 +78,7 @@ pub(crate) fn render_rows<'n, 'v>(
     value: impl Fn(usize, usize) -> Cell<'v>,
 ) -> io::Result<Vec<u8>> {
     match format {
-        Format::Json => render_json(names, rows, value),
+        Format::Json => render_json(names, 0..rows, rows, value),
         Format::Tsv | Format::Csv => render_text(names, rows, format, value),
         Format::Npz => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -87,18 +87,19 @@ pub(crate) fn render_rows<'n, 'v>(
     }
 }
 
-fn render_json<'n, 'v>(
+pub(crate) fn render_json<'n, 'v, R: Copy>(
     names: impl Iterator<Item = &'n str> + Clone,
-    rows: usize,
-    value: impl Fn(usize, usize) -> Cell<'v>,
+    rows: impl Iterator<Item = R>,
+    row_count: usize,
+    value: impl Fn(R, usize) -> Cell<'v>,
 ) -> io::Result<Vec<u8>> {
     let mut output = Vec::new();
-    if rows == 0 {
+    if row_count == 0 {
         output.extend_from_slice(b"[]\n");
         return Ok(output);
     }
     output.extend_from_slice(b"[\n");
-    for row in 0..rows {
+    for (row_index, row) in rows.enumerate() {
         output.extend_from_slice(b"  {");
         for (index, name) in names.clone().enumerate() {
             if index > 0 {
@@ -112,7 +113,7 @@ fn render_json<'n, 'v>(
             write_cell(&mut output, value(row, index), true)?;
         }
         output.extend_from_slice(b"\n  }");
-        if row + 1 < rows {
+        if row_index + 1 < row_count {
             output.push(b',');
         }
         output.push(b'\n');

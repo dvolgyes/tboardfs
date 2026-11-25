@@ -143,7 +143,7 @@ impl Tree {
                         pending.push((ino, dir));
                         ino
                     }
-                    Entry::File(content) => self.push(parent, NodeData::File(content)),
+                    Entry::File(file) => self.push(parent, NodeData::File(file.content)),
                 };
                 children.push((name, ino));
             }
@@ -399,7 +399,7 @@ impl Filesystem for Mount {
         if size == 0 {
             return reply.data(&[]);
         }
-        match content {
+        match content.base() {
             Content::Bytes(data) => reply.data(&data[offset as usize..][..size]),
             Content::Derived(source, data) => {
                 if source.check().is_err() {
@@ -409,6 +409,7 @@ impl Filesystem for Mount {
             }
             Content::Span(span) => self.read_span(ino, span, offset, size, &[], reply),
             Content::Npy(file) => self.read_npy(ino, file, offset as usize, size, reply),
+            Content::Shared(_) => unreachable!("resolved content"),
         }
     }
 }

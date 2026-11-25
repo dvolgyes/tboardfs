@@ -256,9 +256,9 @@ fn as_f32(value: Number) -> f32 {
     }
 }
 
-fn cell(row: &Row, epoch: &impl Fn(i64) -> Option<i64>, column: usize) -> Number {
+fn cell(row: &Row, epoch: &impl Fn(&Row) -> Option<i64>, column: usize) -> Number {
     match column {
-        0 => Number::Float(epoch(row.step).map_or(f64::NAN, |n| n as f64)),
+        0 => Number::Float(epoch(row).map_or(f64::NAN, |n| n as f64)),
         1 => Number::Int(row.step),
         2 => Number::Float(row.time),
         3 => Number::Float(row.relative),
@@ -273,13 +273,54 @@ pub(crate) fn render(
     epoch: impl Fn(i64) -> Option<i64>,
     format: Format,
 ) -> io::Result<Vec<u8>> {
+    render_ordered(
+        rows.iter(),
+        rows.len(),
+        dtype,
+        |row| epoch(row.step),
+        format,
+    )
+}
+
+pub(crate) fn render_slice(
+    rows: &[Row],
+    spans: &[std::ops::Range<usize>],
+    dtype: Dtype,
+    epoch: i64,
+    format: Format,
+) -> io::Result<Vec<u8>> {
+    for span in spans {
+        if span.start > span.end || span.end > rows.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "scalar span out of bounds",
+            ));
+        }
+    }
+    let row_count = spans.iter().map(|span| span.end - span.start).sum();
+    render_ordered(
+        spans.iter().flat_map(|span| rows[span.clone()].iter()),
+        row_count,
+        dtype,
+        |_| Some(epoch),
+        format,
+    )
+}
+
+fn render_ordered<'a>(
+    rows: impl Iterator<Item = &'a Row> + Clone,
+    row_count: usize,
+    dtype: Dtype,
+    epoch: impl Fn(&Row) -> Option<i64>,
+    format: Format,
+) -> io::Result<Vec<u8>> {
     match format {
-        Format::Json => table::render_rows(
+        Format::Json => table::render_json(
             COLUMNS.iter().map(|&(name, _, _)| name),
-            rows.len(),
-            format,
+            rows,
+            row_count,
             |row, column| {
-                let value = cell(&rows[row], &epoch, column);
+                let value = cell(row, &epoch, column);
                 Cell::Real(if column == 4 {
                     dtype.cast(value)
                 } else {
@@ -288,14 +329,14 @@ pub(crate) fn render(
             },
         ),
         Format::Tsv | Format::Csv => render_text(rows, dtype, &epoch, format),
-        Format::Npz => render_npz(rows, dtype, &epoch),
+        Format::Npz => render_npz(rows, row_count, dtype, &epoch),
     }
 }
 
-fn render_text(
-    rows: &[Row],
+fn render_text<'a>(
+    rows: impl Iterator<Item = &'a Row>,
     dtype: Dtype,
-    epoch: &impl Fn(i64) -> Option<i64>,
+    epoch: &impl Fn(&Row) -> Option<i64>,
     format: Format,
 ) -> io::Result<Vec<u8>> {
     let sep = if format == Format::Tsv { b'\t' } else { b',' };
@@ -368,10 +409,11 @@ fn write_half(out: &mut Vec<u8>, value: f64) -> io::Result<()> {
     unreachable!("five significant digits round-trip through binary16")
 }
 
-fn render_npz(
-    rows: &[Row],
+fn render_npz<'a>(
+    rows: impl Iterator<Item = &'a Row> + Clone,
+    row_count: usize,
     dtype: Dtype,
-    epoch: &impl Fn(i64) -> Option<i64>,
+    epoch: &impl Fn(&Row) -> Option<i64>,
 ) -> io::Result<Vec<u8>> {
     let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
@@ -382,8 +424,8 @@ fn render_npz(
             out.get_mut()
                 .start_file(name, options)
                 .map_err(io::Error::other)?;
-            out.write_all(&npy_prefix(column_dtype.descr(), &[rows.len() as u64], 0)?)?;
-            for row in rows {
+            out.write_all(&npy_prefix(column_dtype.descr(), &[row_count as u64], 0)?)?;
+            for row in rows.clone() {
                 column_dtype.write_binary(&mut out, cell(row, epoch, column))?;
             }
             out.flush()?;
@@ -502,5 +544,95 @@ mod tests {
                 _ => assert_eq!(u64::from_le_bytes(payload), u64::MAX),
             }
         }
+    }
+
+    #[test]
+    fn disjoint_scalar_slices_preserve_order_and_export_epoch() {
+        let rows = [
+            Row {
+                step: 0,
+                time: 1.0,
+                relative: 0.0,
+                value: Number::Float(9.0),
+            },
+            Row {
+                step: 9_007_199_254_740_993,
+                time: 2.5,
+                relative: 0.25,
+                value: Number::Float(0.1),
+            },
+            Row {
+                step: 2,
+                time: 3.0,
+                relative: 0.5,
+                value: Number::Float(8.0),
+            },
+            Row {
+                step: i64::MAX,
+                time: 4.5,
+                relative: 0.75,
+                value: Number::Float(2.5),
+            },
+        ];
+        let spans = [3..4, 1..2];
+        let json =
+            String::from_utf8(render_slice(&rows, &spans, Dtype::F32, 7, Format::Json).unwrap())
+                .unwrap();
+        assert!(json.contains("\"epoch\": 7.0,\n    \"step\": 9223372036854775807"));
+        assert!(json.contains("\"epoch\": 7.0,\n    \"step\": 9007199254740993"));
+        assert!(json.contains("\"value\": 0.10000000149011612"));
+        assert!(
+            json.find("\"step\": 9223372036854775807").unwrap()
+                < json.find("\"step\": 9007199254740993").unwrap()
+        );
+        assert_eq!(
+            render_slice(&rows, &spans, Dtype::F32, 7, Format::Csv).unwrap(),
+            b"epoch,step,wall_time,relative_time,value\n7.0,9223372036854775807,4.5,0.75,2.5\n7.0,9007199254740993,2.5,0.25,0.1\n"
+        );
+    }
+
+    #[test]
+    fn empty_scalar_slices_keep_format_contracts() {
+        let rows = [Row {
+            step: 1,
+            time: 1.0,
+            relative: 0.0,
+            value: Number::Int(1),
+        }];
+        let spans = [];
+        assert_eq!(
+            render_slice(&rows, &spans, Dtype::I64, 0, Format::Json).unwrap(),
+            b"[]\n"
+        );
+        assert_eq!(
+            render_slice(&rows, &spans, Dtype::I64, 0, Format::Csv).unwrap(),
+            b"epoch,step,wall_time,relative_time,value\n"
+        );
+        let bytes = render_slice(&rows, &spans, Dtype::I64, 0, Format::Npz).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        for (_, name, _) in COLUMNS {
+            let mut entry = archive.by_name(name).unwrap();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            assert_eq!(npyz::NpyFile::new(&bytes[..]).unwrap().shape(), &[0]);
+        }
+    }
+
+    #[test]
+    fn invalid_scalar_spans_are_rejected() {
+        let rows = [];
+        let span = 1..2;
+        assert_eq!(
+            render_slice(
+                &rows,
+                std::slice::from_ref(&span),
+                Dtype::I64,
+                0,
+                Format::Json
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 }

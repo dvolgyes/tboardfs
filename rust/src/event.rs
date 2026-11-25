@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::io;
 
@@ -24,6 +25,7 @@ pub(crate) struct Event<'a> {
     pub wall_time: f64,
     pub items: Vec<Item<'a>>,
     pub has_values: bool,
+    metadata: MetadataHints<'a>,
 }
 
 pub(crate) enum Item<'a> {
@@ -35,6 +37,7 @@ pub(crate) enum Item<'a> {
         kind: GraphKind,
         tag: &'a str,
         data: &'a [u8],
+        value_ordinal: usize,
     },
     Scalar {
         tag: &'a str,
@@ -65,7 +68,7 @@ pub(crate) enum Item<'a> {
         part: crate::mesh::Part,
         array: Array<'a>,
     },
-    Hparams(&'a [u8]),
+    Hparams(Cow<'a, [u8]>),
     Layout(Vec<u8>),
     Strings {
         tag: &'a str,
@@ -74,7 +77,7 @@ pub(crate) enum Item<'a> {
     },
     Fallback {
         tag: &'a str,
-        plugin: &'a str,
+        plugin: Cow<'a, str>,
         json: Vec<u8>,
     },
 }
@@ -369,16 +372,140 @@ impl<'a> Wire<'a> {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Binding<'a> {
+    plugin: &'a str,
+    content: &'a [u8],
+}
+
+#[derive(Default)]
+struct OwnedBinding {
+    plugin: String,
+    content: Vec<u8>,
+}
+
+impl OwnedBinding {
+    fn borrowed(&self) -> Binding<'_> {
+        Binding {
+            plugin: &self.plugin,
+            content: &self.content,
+        }
+    }
+}
+
+struct MetadataHint<'a> {
+    value: &'a [u8],
+    tag: &'a str,
+    explicit: Option<Binding<'a>>,
+}
+
+#[derive(Default)]
+struct MetadataHints<'a> {
+    first: Option<MetadataHint<'a>>,
+    rest: Vec<MetadataHint<'a>>,
+}
+
+impl<'a> MetadataHints<'a> {
+    fn push(&mut self, hint: MetadataHint<'a>) {
+        if self.first.is_none() {
+            self.first = Some(hint);
+        } else {
+            self.rest.push(hint);
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RunMetadata(HashMap<String, OwnedBinding>);
+
+impl RunMetadata {
+    pub(crate) fn resolve<'a>(
+        &mut self,
+        data: &'a [u8],
+        mut event: Event<'a>,
+    ) -> Result<Event<'a>> {
+        let hints = std::mem::take(&mut event.metadata);
+        let mut pending = HashMap::new();
+        let mut inherited = Vec::new();
+        for hint in hints.first.into_iter().chain(hints.rest) {
+            let binding = pending
+                .get(hint.tag)
+                .copied()
+                .or_else(|| self.0.get(hint.tag).map(OwnedBinding::borrowed))
+                .unwrap_or_default();
+            if let Some(explicit) = hint.explicit {
+                if explicit != binding {
+                    pending.insert(hint.tag, explicit);
+                }
+            } else if binding != Binding::default() {
+                inherited.push((hint.value, binding));
+            }
+        }
+        if !inherited.is_empty() {
+            event = decode_projection(data, Some(&inherited))?;
+        }
+        drop(inherited);
+        for (tag, binding) in pending {
+            if binding.plugin.is_empty() && binding.content.is_empty() {
+                self.0.remove(tag);
+            } else if let Some(previous) = self.0.get_mut(tag) {
+                if previous.plugin != binding.plugin {
+                    previous.plugin.clear();
+                    previous.plugin.push_str(binding.plugin);
+                }
+                if previous.content != binding.content {
+                    previous.content.clear();
+                    previous.content.extend_from_slice(binding.content);
+                }
+            } else {
+                self.0.insert(
+                    tag.to_owned(),
+                    OwnedBinding {
+                        plugin: binding.plugin.to_owned(),
+                        content: binding.content.to_vec(),
+                    },
+                );
+            }
+        }
+        Ok(event)
+    }
+}
+
+type Inherited<'frame, 'binding> = &'binding [(&'frame [u8], Binding<'binding>)];
+
+struct Budget {
+    histogram_budget: usize,
+    pr_budget: usize,
+    generated_budget: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            histogram_budget: MAX_ITEMS,
+            pr_budget: MAX_PR_EVENT_CELLS,
+            generated_budget: MAX_GENERATED_TENSOR_BYTES,
+        }
+    }
+}
+
 pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
+    decode_projection(data, None)
+}
+
+fn decode_projection<'a>(
+    data: &'a [u8],
+    mut inherited: Option<Inherited<'a, '_>>,
+) -> Result<Event<'a>> {
     let mut wire = Wire::new(data);
-    let mut histogram_budget = MAX_ITEMS;
-    let mut pr_budget = MAX_PR_EVENT_CELLS;
-    let mut generated_budget = MAX_GENERATED_TENSOR_BYTES;
+    let mut budget = Budget::default();
+    let mut ordinal = 0;
     let mut event = Event {
         step: 0,
         wall_time: 0.0,
         items: Vec::new(),
         has_values: false,
+        metadata: MetadataHints::default(),
     };
     while let Some(tag) = wire.next()? {
         match tag {
@@ -388,13 +515,17 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
                 wire.bytes()?,
                 &mut event.items,
                 &mut event.has_values,
-                &mut histogram_budget,
-                &mut pr_budget,
-                &mut generated_budget,
+                &mut budget,
+                &mut event.metadata,
+                &mut inherited,
+                &mut ordinal,
             )?,
             26 | 34 | 50 | 58 | 66 | 74 => {
                 let data = wire.bytes()?;
                 event.items.clear();
+                event.metadata.first = None;
+                event.metadata.rest.clear();
+                ordinal = 0;
                 if matches!(tag, 34 | 74) {
                     event.items.push(Item::Graph {
                         meta: tag == 74,
@@ -403,9 +534,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
                 } else if tag == 66 {
                     event.items.push(tagged_metadata(data)?);
                 }
-                histogram_budget = MAX_ITEMS;
-                pr_budget = MAX_PR_EVENT_CELLS;
-                generated_budget = MAX_GENERATED_TENSOR_BYTES;
+                budget = Budget::default();
                 event.has_values = tag == 66;
             }
             _ => wire.skip(tag, 0)?,
@@ -432,6 +561,7 @@ fn tagged_metadata(data: &[u8]) -> Result<Item<'_>> {
         },
         tag,
         data: payload,
+        value_ordinal: 0,
     })
 }
 
@@ -439,24 +569,20 @@ fn summary<'a>(
     data: &'a [u8],
     items: &mut Vec<Item<'a>>,
     has_values: &mut bool,
-    histogram_budget: &mut usize,
-    pr_budget: &mut usize,
-    generated_budget: &mut usize,
+    budget: &mut Budget,
+    metadata: &mut MetadataHints<'a>,
+    inherited: &mut Option<Inherited<'a, '_>>,
+    ordinal: &mut usize,
 ) -> Result<()> {
     let mut wire = Wire::new(data);
-    let mut ordinal = 0;
     while let Some(tag) = wire.next()? {
         if tag == 10 {
             *has_values = true;
-            value(
-                wire.bytes()?,
-                items,
-                histogram_budget,
-                pr_budget,
-                generated_budget,
-                ordinal,
-            )?;
-            ordinal += 1;
+            if *ordinal >= MAX_ITEMS {
+                return Err(Error::Message("too many values in Event".into()));
+            }
+            value(wire.bytes()?, items, budget, metadata, inherited, *ordinal)?;
+            *ordinal += 1;
         } else {
             wire.skip(tag, 0)?;
         }
@@ -485,15 +611,20 @@ enum Value<'a> {
 fn value<'a>(
     data: &'a [u8],
     items: &mut Vec<Item<'a>>,
-    histogram_budget: &mut usize,
-    pr_budget: &mut usize,
-    generated_budget: &mut usize,
+    budget: &mut Budget,
+    metadata: &mut MetadataHints<'a>,
+    inherited: &mut Option<Inherited<'a, '_>>,
     ordinal: usize,
 ) -> Result<()> {
+    let Budget {
+        histogram_budget,
+        pr_budget,
+        generated_budget,
+    } = budget;
     let mut wire = Wire::new(data);
     let mut name = "";
-    let mut plugin = "";
-    let mut plugin_content = &[][..];
+    let mut node_name = "";
+    let mut explicit = None;
     let mut active = Value::Other;
     let mut tensor = Tensor::default();
     let mut tensor_fields = &[][..];
@@ -534,9 +665,7 @@ fn value<'a>(
                 wire.bytes()?;
                 active = Value::Other;
             }
-            58 => {
-                wire.string()?;
-            }
+            58 => node_name = wire.string()?,
             66 => {
                 if !matches!(active, Value::Tensor) {
                     tensor = Tensor::default();
@@ -545,10 +674,33 @@ fn value<'a>(
                 tensor.read(wire.bytes()?)?;
                 active = Value::Tensor;
             }
-            74 => read_metadata(wire.bytes()?, &mut plugin, &mut plugin_content)?,
+            74 => read_metadata(wire.bytes()?, &mut explicit)?,
             tag => wire.skip(tag, 0)?,
         }
     }
+    let has_tensor = matches!(active, Value::Tensor);
+    if name.is_empty() && has_tensor {
+        name = node_name;
+    }
+    let mut bound = None;
+    if let Some(replay) = inherited {
+        if let Some(((value, binding), rest)) = replay.split_first() {
+            if std::ptr::eq(data, *value) {
+                bound = Some(*binding);
+                *replay = rest;
+            }
+        }
+    } else {
+        metadata.push(MetadataHint {
+            value: data,
+            tag: name,
+            explicit,
+        });
+    }
+    let Binding {
+        plugin,
+        content: plugin_content,
+    } = explicit.or(bound).unwrap_or_default();
     if plugin.eq_ignore_ascii_case("hparams") || plugin.eq_ignore_ascii_case("hparams_keras") {
         reserve_items(items, 2)?;
         let scalar = match active {
@@ -563,8 +715,21 @@ fn value<'a>(
                 dtype,
             });
         }
-        items.push(Item::Hparams(plugin_content));
+        items.push(Item::Hparams(match explicit {
+            Some(binding) => Cow::Borrowed(binding.content),
+            None => Cow::Owned(plugin_content.to_vec()),
+        }));
         return Ok(());
+    }
+    let before = items.len();
+    let scalar = if has_tensor { tensor.scalar() } else { None };
+    if let Some((value, dtype)) = scalar {
+        reserve_items(items, 1)?;
+        items.push(Item::Scalar {
+            tag: name,
+            value,
+            dtype,
+        });
     }
     if plugin.eq_ignore_ascii_case("custom_scalars") {
         if !matches!(active, Value::Tensor) || tensor.strings == 0 {
@@ -595,7 +760,6 @@ fn value<'a>(
         }
         return Ok(());
     }
-    let before = items.len();
     match active {
         Value::Scalar(value) => {
             reserve_items(items, 1)?;
@@ -626,6 +790,7 @@ fn value<'a>(
                         kind,
                         tag: name,
                         data,
+                        value_ordinal: ordinal,
                     });
                     return Ok(());
                 }
@@ -670,16 +835,7 @@ fn value<'a>(
                 }
             }
         }
-        Value::Tensor if plugin.eq_ignore_ascii_case("scalars") => {
-            if let Some((value, dtype)) = tensor.scalar() {
-                reserve_items(items, 1)?;
-                items.push(Item::Scalar {
-                    tag: name,
-                    value,
-                    dtype,
-                });
-            }
-        }
+        Value::Tensor if plugin.eq_ignore_ascii_case("scalars") => {}
         Value::Histogram => {
             if let Some(buckets) = histogram.buckets(*histogram_budget) {
                 *histogram_budget -= buckets.len();
@@ -704,23 +860,19 @@ fn value<'a>(
                 items.push(Item::PrCurve { tag: name, array });
             }
         }
-        Value::Tensor if plugin.is_empty() || tensor_plugin(plugin) => {
-            if let Some((value, dtype)) = plugin.is_empty().then(|| tensor.scalar()).flatten() {
-                reserve_items(items, 1)?;
-                items.push(Item::Scalar {
-                    tag: name,
-                    value,
-                    dtype,
-                });
-            } else if let Some(array) = tensor.array(tensor_fields, generated_budget, None)? {
+        Value::Tensor if (plugin.is_empty() && scalar.is_none()) || tensor_plugin(plugin) => {
+            if let Some(array) = tensor.array(tensor_fields, generated_budget, None)? {
                 reserve_items(items, 1)?;
                 items.push(Item::Tensor { tag: name, array });
             }
         }
         _ => {}
     }
-    let has_tensor = matches!(active, Value::Tensor);
-    let typed = items.len() != before;
+    let typed = matches!(active, Value::Scalar(_))
+        || (scalar.is_some() && (plugin.is_empty() || plugin.eq_ignore_ascii_case("scalars")))
+        || items[before..]
+            .iter()
+            .any(|item| !matches!(item, Item::Scalar { .. }));
     if has_tensor {
         tensor.embedded(tensor_fields, plugin, name, ordinal, items)?;
     }
@@ -743,7 +895,16 @@ fn value<'a>(
             reserve_items(items, 1)?;
             items.push(Item::Fallback {
                 tag: name,
-                plugin,
+                plugin: match explicit {
+                    Some(binding) if !binding.plugin.is_empty() => Cow::Borrowed(binding.plugin),
+                    _ if bound.is_some_and(|binding| !binding.plugin.is_empty()) => {
+                        Cow::Owned(plugin.to_owned())
+                    }
+                    _ => Cow::Borrowed(match plugin {
+                        "text" => "text",
+                        _ => "tensors",
+                    }),
+                },
                 json,
             });
         } else {
@@ -794,19 +955,21 @@ fn encoded_blob(data: &[u8]) -> Result<Option<&[u8]>> {
     Ok(image)
 }
 
-fn read_metadata<'a>(data: &'a [u8], plugin: &mut &'a str, content: &mut &'a [u8]) -> Result<()> {
+fn read_metadata<'a>(data: &'a [u8], explicit: &mut Option<Binding<'a>>) -> Result<()> {
     let mut wire = Wire::new(data);
     while let Some(tag) = wire.next()? {
         match tag {
             10 => {
                 let mut fields = Wire::new(wire.bytes()?);
+                let mut binding = Binding::default();
                 while let Some(field) = fields.next()? {
                     match field {
-                        10 => *plugin = fields.string()?,
-                        18 => *content = fields.bytes()?,
+                        10 => binding.plugin = fields.string()?,
+                        18 => binding.content = fields.bytes()?,
                         _ => fields.skip(field, 0)?,
                     }
                 }
+                *explicit = Some(binding);
             }
             18 | 26 => {
                 wire.string()?;
@@ -1767,6 +1930,194 @@ mod tests {
         }
     }
 
+    fn plugin_tensor_value(tag: &[u8], plugin: Option<&[u8]>) -> Vec<u8> {
+        let tensor = [8, 1, 45, 0, 0, 128, 63];
+        let mut value = bytes_field(1, tag);
+        value.extend(bytes_field(8, &tensor));
+        if let Some(plugin) = plugin {
+            value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, plugin))));
+        }
+        value
+    }
+
+    fn values_frame(values: &[Vec<u8>]) -> Vec<u8> {
+        let summary = values
+            .iter()
+            .flat_map(|value| bytes_field(1, value))
+            .collect::<Vec<_>>();
+        bytes_field(5, &summary)
+    }
+
+    fn has_fallback_plugin(event: &Event<'_>, expected: &str) -> bool {
+        event.items.iter().any(
+            |item| matches!(item, Item::Fallback { plugin, .. } if plugin.as_ref() == expected),
+        )
+    }
+    fn image_tensor_value(tag: &[u8], plugin: Option<&[u8]>) -> Vec<u8> {
+        let shape = bytes_field(2, &[8, 3]);
+        let mut tensor = vec![8, DT_STRING as u8];
+        tensor.extend(bytes_field(2, &shape));
+        tensor.extend(bytes_field(8, b"1"));
+        tensor.extend(bytes_field(8, b"1"));
+        tensor.extend(bytes_field(8, b"\x89PNG\r\n\x1a\npixels"));
+        let mut value = bytes_field(1, tag);
+        value.extend(bytes_field(8, &tensor));
+        if let Some(plugin) = plugin {
+            value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, plugin))));
+        }
+        value
+    }
+
+    #[test]
+    fn image_envelopes_survive_empty_and_absent_metadata() {
+        let mut metadata = RunMetadata::default();
+        for plugin in [Some(&b"images"[..]), None, Some(&b""[..]), None] {
+            let frame = scalar_event(&image_tensor_value(b"train/image", plugin));
+            let event = metadata.resolve(&frame, decode(&frame).unwrap()).unwrap();
+            assert!(event.items.iter().any(|item| matches!(
+                item,
+                Item::Media {
+                    kind: Media::Image,
+                    tag: "train/image",
+                    ..
+                }
+            )));
+        }
+    }
+
+    #[test]
+    fn metadata_inherits_only_after_a_successful_frame_decode() {
+        let first = scalar_event(&plugin_tensor_value(b"x", Some(b"my_plugin")));
+        let mut metadata = RunMetadata::default();
+        let event = metadata.resolve(&first, decode(&first).unwrap()).unwrap();
+        assert!(has_fallback_plugin(&event, "my_plugin"));
+
+        let unresolved = scalar_event(&plugin_tensor_value(b"other", None));
+        let event = metadata
+            .resolve(&unresolved, decode(&unresolved).unwrap())
+            .unwrap();
+        assert!(!has_fallback_plugin(&event, "my_plugin"));
+
+        let inherited = scalar_event(&plugin_tensor_value(b"x", None));
+        let event = metadata
+            .resolve(&inherited, decode(&inherited).unwrap())
+            .unwrap();
+        assert!(has_fallback_plugin(&event, "my_plugin"));
+    }
+
+    #[test]
+    fn metadata_definitions_are_ordered_within_a_frame() {
+        let frame = values_frame(&[
+            plugin_tensor_value(b"x", Some(b"my_plugin")),
+            plugin_tensor_value(b"x", None),
+        ]);
+        let event = decode(&frame).unwrap();
+        let event = RunMetadata::default().resolve(&frame, event).unwrap();
+        assert_eq!(
+            event
+                .items
+                .iter()
+                .filter(|item| {
+                    matches!(item, Item::Fallback { plugin, .. } if plugin.as_ref() == "my_plugin")
+                })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn explicit_empty_metadata_clears_inherited_plugin() {
+        let mut metadata = RunMetadata::default();
+        let first = scalar_event(&plugin_tensor_value(b"x", Some(b"my_plugin")));
+        metadata.resolve(&first, decode(&first).unwrap()).unwrap();
+
+        let clear = scalar_event(&plugin_tensor_value(b"x", Some(b"")));
+        let event = metadata.resolve(&clear, decode(&clear).unwrap()).unwrap();
+        assert!(!has_fallback_plugin(&event, "my_plugin"));
+
+        let later = scalar_event(&plugin_tensor_value(b"x", None));
+        let event = metadata.resolve(&later, decode(&later).unwrap()).unwrap();
+        assert!(!has_fallback_plugin(&event, "my_plugin"));
+    }
+
+    #[test]
+    fn unresolved_metadata_does_not_replay() {
+        let mut value = bytes_field(1, b"x");
+        value.push(21);
+        value.extend(1.0f32.to_bits().to_le_bytes());
+        let frame = scalar_event(&value);
+        let event = decode(&frame).unwrap();
+        let event = RunMetadata::default().resolve(&frame, event).unwrap();
+        assert!(matches!(event.items.as_slice(), [Item::Scalar { .. }]));
+    }
+
+    #[test]
+    fn explicit_non_scalar_plugin_keeps_numeric_singleton_projection() {
+        let frame = scalar_event(&plugin_tensor_value(b"x", Some(b"my_plugin")));
+        let event = decode(&frame).unwrap();
+        assert!(
+            event
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Scalar { .. }))
+        );
+        assert!(has_fallback_plugin(&event, "my_plugin"));
+    }
+    #[test]
+    fn empty_tensor_tag_uses_node_name() {
+        let tensor = [8, 1, 45, 0, 0, 128, 63];
+        let mut value = bytes_field(7, b"node/name");
+        value.extend(bytes_field(8, &tensor));
+        value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, b"scalars"))));
+        let frame = scalar_event(&value);
+        let event = decode(&frame).unwrap();
+        assert!(matches!(
+            event.items.as_slice(),
+            [Item::Scalar {
+                tag: "node/name",
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn inherited_metadata_keeps_legacy_image_and_audio_projection() {
+        let image_definition = plugin_tensor_value(b"image", Some(b"other_plugin"));
+        let audio_definition = plugin_tensor_value(b"audio", Some(b"other_plugin"));
+        let image = {
+            let mut value = bytes_field(1, b"image");
+            value.extend(bytes_field(4, &bytes_field(4, b"\x89PNG\r\n\x1a\npixels")));
+            value
+        };
+        let audio = {
+            let mut value = bytes_field(1, b"audio");
+            value.extend(bytes_field(
+                6,
+                &bytes_field(4, b"RIFF\x00\x00\x00\x00WAVEaudio"),
+            ));
+            value
+        };
+        let frame = values_frame(&[image_definition, audio_definition, image, audio]);
+        let event = decode(&frame).unwrap();
+        let event = RunMetadata::default().resolve(&frame, event).unwrap();
+        assert!(event.items.iter().any(|item| matches!(
+            item,
+            Item::Media {
+                kind: Media::Image,
+                tag: "image",
+                ..
+            }
+        )));
+        assert!(event.items.iter().any(|item| matches!(
+            item,
+            Item::Media {
+                kind: Media::Audio,
+                tag: "audio",
+                ..
+            }
+        )));
+    }
+
     #[test]
     fn retains_tensor_from_unrelated_plugin_as_fallback() {
         let tensor = [8, 1, 45, 0, 0, 128, 63];
@@ -1776,14 +2127,24 @@ mod tests {
         value.extend(bytes_field(9, &metadata));
         let data = scalar_event(&value);
         let event = decode(&data).unwrap();
-        let [Item::Fallback { tag, plugin, json }] = event.items.as_slice() else {
+        let Some(Item::Fallback { tag, plugin, json }) = event
+            .items
+            .iter()
+            .find(|item| matches!(item, Item::Fallback { .. }))
+        else {
             panic!("expected packed plugin record");
         };
-        assert_eq!((*tag, *plugin), ("plugin/value", "my_plugin"));
+        assert_eq!((*tag, plugin.as_ref()), ("plugin/value", "my_plugin"));
         assert!(
             std::str::from_utf8(json)
                 .unwrap()
                 .contains(r#""values":{"5":[1.0]}"#)
+        );
+        assert!(
+            event
+                .items
+                .iter()
+                .any(|item| matches!(item, Item::Scalar { .. }))
         );
         assert!(event.has_values);
     }
@@ -1834,8 +2195,9 @@ mod tests {
         tensor.extend(bytes_field(8, b"1"));
         tensor.extend(bytes_field(8, b"\x89PNG\r\n\x1a\nfirst"));
         tensor.extend(bytes_field(8, b"\xff\xd8\xffsecond"));
-        let mut value = bytes_field(1, b"train/examples");
+        let mut value = bytes_field(1, b"train/example");
         value.extend(bytes_field(8, &tensor));
+        value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, b"images"))));
         let data = scalar_event(&value);
         let event = decode(&data).unwrap();
         assert_eq!(event.items.len(), 2);
@@ -1919,12 +2281,8 @@ mod tests {
         value.extend(bytes_field(9, &bytes_field(1, &bytes_field(1, b"audio"))));
         let data = scalar_event(&value);
         let event = decode(&data).unwrap();
-        assert!(matches!(
-            event.items.as_slice(),
-            [Item::Fallback {
-                plugin: "audio",
-                ..
-            }]
+        assert!(event.items.iter().any(
+            |item| matches!(item, Item::Fallback { plugin, .. } if plugin.as_ref() == "audio")
         ));
     }
 
@@ -2117,12 +2475,8 @@ mod tests {
         tensor.extend(bytes_field(2, &shape));
         let bytes = scalar_event(&tf2_histogram_value(b"large", &tensor));
         let event = decode(&bytes).unwrap();
-        assert!(matches!(
-            event.items.as_slice(),
-            [Item::Fallback {
-                plugin: "histograms",
-                ..
-            }]
+        assert!(event.items.iter().any(
+            |item| matches!(item, Item::Fallback { plugin, .. } if plugin.as_ref() == "histograms")
         ));
     }
 
@@ -2212,7 +2566,14 @@ mod tests {
         tensor.extend(bytes_field(4, &content));
         let bytes = scalar_event(&pr_curve_value(b"raw", &tensor, b"tensors"));
         let event = decode(&bytes).unwrap();
-        let [Item::Tensor { array, .. }] = event.items.as_slice() else {
+        let [
+            Item::Scalar {
+                value: Number::Float(2.5),
+                ..
+            },
+            Item::Tensor { array, .. },
+        ] = event.items.as_slice()
+        else {
             panic!("expected raw numeric tensor");
         };
         assert!(matches!(&array.data, Cow::Borrowed(_)));
@@ -2225,7 +2586,14 @@ mod tests {
         tensor.extend(3.5f32.to_le_bytes());
         let bytes = scalar_event(&pr_curve_value(b"scalar", &tensor, b"tensors"));
         let event = decode(&bytes).unwrap();
-        let [Item::Tensor { array, .. }] = event.items.as_slice() else {
+        let [
+            Item::Scalar {
+                value: Number::Float(3.5),
+                ..
+            },
+            Item::Tensor { array, .. },
+        ] = event.items.as_slice()
+        else {
             panic!("expected rank-zero numeric tensor");
         };
         assert!(array.shape().is_empty());
@@ -2244,12 +2612,9 @@ mod tests {
         tensor.extend(bytes_field(2, &tensor_shape(&[2])));
         tensor.extend(bytes_field(4, &1.0f32.to_le_bytes()));
         let bytes = scalar_event(&pr_curve_value(b"mismatch", &tensor, b"tensors"));
-        assert!(matches!(
-            decode(&bytes).unwrap().items.as_slice(),
-            [Item::Fallback {
-                plugin: "tensors",
-                ..
-            }]
+        let event = decode(&bytes).unwrap();
+        assert!(event.items.iter().any(
+            |item| matches!(item, Item::Fallback { plugin, .. } if plugin.as_ref() == "tensors")
         ));
     }
 
@@ -2331,18 +2696,13 @@ mod tests {
             let bytes = scalar_event(&pr_curve_value(b"uint16", &tensor, b"pr_curves"));
             let event = decode(&bytes).unwrap();
             match (bits, event.items.as_slice()) {
-                (65_535, [Item::PrCurve { array, .. }]) => {
+                (65_535, [Item::Scalar { value: Number::Uint(65_535), .. }, Item::PrCurve { array, .. }]) => {
                     assert_eq!(array.number(0), Number::Uint(65_535));
                 }
-                (
-                    65_536,
-                    [
-                        Item::Fallback {
-                            plugin: "pr_curves",
-                            ..
-                        },
-                    ],
-                ) => {}
+                (65_536, items)
+                    if items.iter().any(
+                        |item| matches!(item, Item::Fallback { plugin, .. } if plugin.as_ref() == "pr_curves")
+                    ) => {}
                 _ => panic!("expected only the representable uint16 value"),
             }
         }
@@ -2398,7 +2758,14 @@ mod tests {
         ));
         let bytes = scalar_event(&value);
         let event = decode(&bytes).unwrap();
-        let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+        let [
+            Item::Scalar {
+                value: Number::Uint(u64::MAX),
+                ..
+            },
+            Item::PrCurve { array, .. },
+        ] = event.items.as_slice()
+        else {
             panic!("expected merged PR curve");
         };
         assert_eq!(array.number(0), Number::Uint(u64::MAX));
@@ -2421,12 +2788,8 @@ mod tests {
         for tensor in [negative, mismatch, zero, broadcast] {
             let bytes = scalar_event(&pr_curve_value(b"bad", &tensor, b"pr_curves"));
             let event = decode(&bytes).unwrap();
-            assert!(matches!(
-                event.items.as_slice(),
-                [Item::Fallback {
-                    plugin: "pr_curves",
-                    ..
-                }]
+            assert!(event.items.iter().any(
+                |item| matches!(item, Item::Fallback { plugin, .. } if plugin.as_ref() == "pr_curves")
             ));
         }
     }
@@ -2460,7 +2823,14 @@ mod tests {
         tensor.extend(bytes_field(5, &1.0f32.to_le_bytes()));
         let bytes = scalar_event(&pr_curve_value(b"content", &tensor, b"pr_curves"));
         let event = decode(&bytes).unwrap();
-        let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+        let [
+            Item::Scalar {
+                value: Number::Float(2.5),
+                ..
+            },
+            Item::PrCurve { array, .. },
+        ] = event.items.as_slice()
+        else {
             panic!("expected content-backed PR curve");
         };
         assert_eq!(array.number(0), Number::Float(2.5));
@@ -2473,7 +2843,14 @@ mod tests {
         tensor.extend(bytes_field(13, &varint(0x3c00)));
         let bytes = scalar_event(&pr_curve_value(b"half", &tensor, b"pr_curves"));
         let event = decode(&bytes).unwrap();
-        let [Item::PrCurve { array, .. }] = event.items.as_slice() else {
+        let [
+            Item::Scalar {
+                value: Number::Float(1.0),
+                ..
+            },
+            Item::PrCurve { array, .. },
+        ] = event.items.as_slice()
+        else {
             panic!("expected float16 PR curve");
         };
         assert_eq!(array.number(0), Number::Float(1.0));
