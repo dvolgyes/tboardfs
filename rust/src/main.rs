@@ -1,6 +1,7 @@
 mod embedded_archive;
 mod embedded_native;
 mod event;
+mod graph_proto;
 mod histogram;
 mod mount;
 mod pr_curve;

@@ -109,6 +109,9 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Text summaries expose the original decoded text or a Markdown preview, with a JSON companion for tables.
 - Recognized files embedded in tensor values retain their original bytes under `tensors/`.
 - Embedded files use an `.embedded` suffix before the extension when a generated tensor view has the same name.
+- TensorFlow 1 graph and meta-graph exports keep the original protobuf bytes.
+- If there is no written graph, `graphs/graph.pb` comes from the newest meta-graph if it is readable and within the
+  graph export limit.
 - Histogram bucket and percentile tables default to JSON, TSV, and NPZ, with a comma-separated `--histogram-format`
   selection from `json,tsv,npz,csv`.
 - Precision-recall curves expose JSON and TSV, with the original NPY array available through `--pr-curve-npy`.

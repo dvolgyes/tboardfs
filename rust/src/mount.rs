@@ -401,6 +401,12 @@ impl Filesystem for Mount {
         }
         match content {
             Content::Bytes(data) => reply.data(&data[offset as usize..][..size]),
+            Content::Derived(source, data) => {
+                if source.check().is_err() {
+                    return reply.error(Errno::EIO);
+                }
+                reply.data(&data[offset as usize..][..size]);
+            }
             Content::Span(span) => self.read_span(ino, span, offset, size, &[], reply),
             Content::Npy(file) => self.read_npy(ino, file, offset as usize, size, reply),
         }

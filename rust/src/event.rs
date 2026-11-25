@@ -27,6 +27,10 @@ pub(crate) struct Event<'a> {
 }
 
 pub(crate) enum Item<'a> {
+    Graph {
+        meta: bool,
+        data: &'a [u8],
+    },
     Scalar {
         tag: &'a str,
         value: Number,
@@ -330,8 +334,14 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
                 &mut generated_budget,
             )?,
             26 | 34 | 50 | 58 | 66 | 74 => {
-                wire.bytes()?;
+                let data = wire.bytes()?;
                 event.items.clear();
+                if matches!(tag, 34 | 74) {
+                    event.items.push(Item::Graph {
+                        meta: tag == 74,
+                        data,
+                    });
+                }
                 histogram_budget = MAX_ITEMS;
                 pr_budget = MAX_PR_EVENT_CELLS;
                 generated_budget = MAX_GENERATED_TENSOR_BYTES;

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use rayon::ThreadPool;
 
 use crate::event::{self, Cell, Item, Media, Number, TextKind};
+use crate::graph_proto;
 use crate::histogram::{self, Observation};
 use crate::pr_curve;
 use crate::record;
@@ -23,6 +24,7 @@ use crate::{embedded_archive, embedded_native};
 
 pub(crate) enum Content {
     Bytes(Vec<u8>),
+    Derived(Arc<Source>, Vec<u8>),
     Span(Span),
     Npy(Box<Npy>),
 }
@@ -30,13 +32,14 @@ pub(crate) enum Content {
 impl Content {
     pub fn len(&self) -> u64 {
         match self {
-            Self::Bytes(data) => data.len() as u64,
+            Self::Bytes(data) | Self::Derived(_, data) => data.len() as u64,
             Self::Span(span) => span.len,
             Self::Npy(file) => file.header.len() as u64 + file.body.len(),
         }
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Span {
     pub source: Arc<Source>,
     pub offset: u64,
@@ -320,6 +323,8 @@ struct Index {
     histograms: Histograms,
     fallbacks: Fallbacks,
     embedded: BTreeMap<String, BTreeMap<String, Span>>,
+    graphs: Vec<Span>,
+    meta_graphs: Vec<Span>,
 }
 
 pub(crate) fn index(
@@ -340,6 +345,8 @@ pub(crate) fn index(
         histograms,
         fallbacks,
         embedded,
+        graphs,
+        meta_graphs,
     } = index;
     let markers = markers(&mut scalars);
     if !scalars.is_empty() {
@@ -352,6 +359,7 @@ pub(crate) fn index(
     }
     let digits = options.step_digits;
     write_histograms(&mut dir, histograms, &markers, &options.histograms, digits)?;
+    write_graphs(&mut dir, graphs, meta_graphs)?;
     for ((tab, plugin, tag, step), json) in fallbacks {
         let tab = dir.dir(tab.into());
         let parent = match plugin {
@@ -373,6 +381,37 @@ pub(crate) fn index(
         }
     }
     Ok(dir)
+}
+
+fn write_graphs(dir: &mut Dir, graphs: Vec<Span>, meta: Vec<Span>) -> io::Result<()> {
+    if graphs.is_empty() && meta.is_empty() {
+        return Ok(());
+    }
+    let dir = dir.dir("graphs".into());
+    if let Some(span) = meta
+        .last()
+        .filter(|span| graphs.is_empty() && span.len <= graph_proto::MAX_BYTES as u64)
+    {
+        let mut data = vec![0; span.len as usize];
+        span.source.read(&mut data, span.offset)?;
+        if let Some(graph) = graph_proto::graph_from_meta(&data) {
+            dir.file(
+                "graph.pb".into(),
+                Content::Derived(span.source.clone(), graph),
+            );
+        }
+    }
+    for (stem, mut files) in [("graph", graphs), ("meta_graph", meta)] {
+        if let Some(latest) = files.pop() {
+            if !files.is_empty() {
+                for (i, span) in files.into_iter().chain([latest.clone()]).enumerate() {
+                    dir.file(format!("{stem}_{i}.pb"), Content::Span(span));
+                }
+            }
+            dir.file(format!("{stem}.pb"), Content::Span(latest));
+        }
+    }
+    Ok(())
 }
 
 fn index_shard(
@@ -421,6 +460,14 @@ fn index_shard(
                 let mut media_names = std::collections::BTreeSet::new();
                 for item in event.items {
                     match item {
+                        Item::Graph { meta, data } => {
+                            let files = if meta {
+                                &mut index.meta_graphs
+                            } else {
+                                &mut index.graphs
+                            };
+                            files.push(Span::payload(&source, &frame, data));
+                        }
                         Item::Scalar { tag, value, dtype } if supported_tag(tag) => {
                             let row = Row {
                                 step,
