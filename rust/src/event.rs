@@ -940,8 +940,8 @@ fn value<'a>(
         }
         _ => {}
     }
-    let typed = matches!(active, Value::Scalar(_))
-        || (scalar.is_some() && (plugin.is_empty() || plugin.eq_ignore_ascii_case("scalars")))
+    let typed = ((matches!(active, Value::Scalar(_)) || scalar.is_some())
+        && (plugin.is_empty() || plugin.eq_ignore_ascii_case("scalars")))
         || items[before..]
             .iter()
             .any(|item| !matches!(item, Item::Scalar { .. }));
@@ -2188,6 +2188,41 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn preserves_opaque_metadata_alongside_legacy_scalar() {
+        let mut value = bytes_field(1, b"opaque");
+        value.extend([0x15, 0, 0, 160, 64]);
+        let mut plugin = bytes_field(1, b"unrecognized");
+        plugin.extend(bytes_field(2, b"\0\xffmetadata"));
+        value.extend(bytes_field(9, &bytes_field(1, &plugin)));
+        let data = scalar_event(&value);
+        let event = decode(&data).unwrap();
+        assert!(event.items.iter().any(|item| matches!(
+            item,
+            Item::Scalar {
+                tag: "opaque",
+                value: Number::Float(5.0),
+                dtype: Dtype::F32
+            }
+        )));
+        let json = event
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Fallback {
+                    tag: "opaque",
+                    plugin,
+                    json,
+                } if plugin == "unrecognized" => Some(json),
+                _ => None,
+            })
+            .expect("opaque plugin view");
+        let json: serde_json::Value = serde_json::from_slice(json).unwrap();
+        assert_eq!(json["plugin_name"], "unrecognized");
+        assert_eq!(json["plugin_content"]["base64"], "AP9tZXRhZGF0YQ==");
+        assert!(json.get("tensor").is_none());
     }
 
     #[test]
