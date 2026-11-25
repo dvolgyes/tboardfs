@@ -10,6 +10,7 @@ const DT_STRING: u32 = 7;
 const MAX_REPEATED_TENSOR_BYTES: usize = 1024;
 const MAX_PR_EVENT_CELLS: usize = 65_536;
 const MAX_NUMPY_RANK: usize = 64;
+const MAX_GENERATED_TENSOR_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct Event<'a> {
     pub step: i64,
@@ -35,6 +36,10 @@ pub(crate) enum Item<'a> {
         buckets: Vec<[f64; 3]>,
     },
     PrCurve {
+        tag: &'a str,
+        array: Array<'a>,
+    },
+    Tensor {
         tag: &'a str,
         array: Array<'a>,
     },
@@ -98,13 +103,17 @@ pub(crate) struct Array<'a> {
     data: Cow<'a, [u8]>,
 }
 
-impl Array<'_> {
+impl<'a> Array<'a> {
+    pub(crate) fn dtype_name(&self) -> &'static str {
+        numeric_dtype(self.dtype).unwrap().name
+    }
+
     pub(crate) fn shape(&self) -> &[u64] {
         &self.shape
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.shape.iter().fold(1usize, |n, &dim| n * dim as usize)
+        self.data.len() / numeric_dtype(self.dtype).unwrap().width
     }
 
     pub(crate) fn cell(&self, index: usize) -> Cell {
@@ -135,6 +144,20 @@ impl Array<'_> {
     }
 
     pub(crate) fn npy(self) -> io::Result<Vec<u8>> {
+        let mut out = self.npy_prefix(self.data.len())?;
+        out.extend_from_slice(&self.data);
+        Ok(out)
+    }
+
+    pub(crate) fn npy_header(&self) -> io::Result<Vec<u8>> {
+        self.npy_prefix(0)
+    }
+
+    pub(crate) fn into_bytes(self) -> Cow<'a, [u8]> {
+        self.data
+    }
+
+    fn npy_prefix(&self, payload_capacity: usize) -> io::Result<Vec<u8>> {
         let spec =
             numeric_dtype(self.dtype).ok_or_else(|| invalid_data("unsupported numeric dtype"))?;
         let mut header = format!(
@@ -154,13 +177,12 @@ impl Array<'_> {
         let padding = (16 - ((10 + header.len() + 1) % 16)) % 16;
         let header_len = u16::try_from(header.len() + padding + 1)
             .map_err(|_| invalid_data("NumPy header too large"))?;
-        let mut out = Vec::with_capacity(10 + usize::from(header_len) + self.data.len());
+        let mut out = Vec::with_capacity(10 + usize::from(header_len) + payload_capacity);
         out.extend_from_slice(b"\x93NUMPY\x01\x00");
         out.extend_from_slice(&header_len.to_le_bytes());
         out.extend_from_slice(header.as_bytes());
         out.resize(out.len() + padding, b' ');
         out.push(b'\n');
-        out.extend_from_slice(&self.data);
         Ok(out)
     }
 }
@@ -255,6 +277,7 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
     let mut wire = Wire::new(data);
     let mut histogram_budget = MAX_ITEMS;
     let mut pr_budget = MAX_PR_EVENT_CELLS;
+    let mut generated_budget = MAX_GENERATED_TENSOR_BYTES;
     let mut event = Event {
         step: 0,
         wall_time: 0.0,
@@ -271,12 +294,14 @@ pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
                 &mut event.has_values,
                 &mut histogram_budget,
                 &mut pr_budget,
+                &mut generated_budget,
             )?,
             26 | 34 | 50 | 58 | 66 | 74 => {
                 wire.bytes()?;
                 event.items.clear();
                 histogram_budget = MAX_ITEMS;
                 pr_budget = MAX_PR_EVENT_CELLS;
+                generated_budget = MAX_GENERATED_TENSOR_BYTES;
                 event.has_values = false;
             }
             _ => wire.skip(tag, 0)?,
@@ -291,13 +316,21 @@ fn summary<'a>(
     has_values: &mut bool,
     histogram_budget: &mut usize,
     pr_budget: &mut usize,
+    generated_budget: &mut usize,
 ) -> Result<()> {
     let mut wire = Wire::new(data);
     let mut ordinal = 0;
     while let Some(tag) = wire.next()? {
         if tag == 10 {
             *has_values = true;
-            value(wire.bytes()?, items, histogram_budget, pr_budget, ordinal)?;
+            value(
+                wire.bytes()?,
+                items,
+                histogram_budget,
+                pr_budget,
+                generated_budget,
+                ordinal,
+            )?;
             ordinal += 1;
         } else {
             wire.skip(tag, 0)?;
@@ -329,6 +362,7 @@ fn value<'a>(
     items: &mut Vec<Item<'a>>,
     histogram_budget: &mut usize,
     pr_budget: &mut usize,
+    generated_budget: &mut usize,
     ordinal: usize,
 ) -> Result<()> {
     let mut wire = Wire::new(data);
@@ -414,8 +448,8 @@ fn value<'a>(
                 tensor.media(tensor_fields, kind, name, ordinal, items)?;
             }
         }
-        Value::Tensor if plugin == "scalars" => {
-            if let Some(value) = tensor.number() {
+        Value::Tensor if plugin.eq_ignore_ascii_case("scalars") => {
+            if let Some(value) = tensor.number(false) {
                 reserve_items(items, 1)?;
                 items.push(Item::Scalar { tag: name, value });
             }
@@ -427,17 +461,30 @@ fn value<'a>(
                 items.push(Item::Histogram { tag: name, buckets });
             }
         }
-        Value::Tensor if plugin == "histograms" => {
+        Value::Tensor if plugin.eq_ignore_ascii_case("histograms") => {
             if let Some(buckets) = tensor.histogram(tensor_fields, *histogram_budget)? {
                 *histogram_budget -= buckets.len();
                 reserve_items(items, 1)?;
                 items.push(Item::Histogram { tag: name, buckets });
             }
         }
-        Value::Tensor if plugin == "pr_curves" || plugin == "pr_curve" => {
-            if let Some(array) = tensor.pr_array(tensor_fields, pr_budget)? {
+        Value::Tensor
+            if plugin.eq_ignore_ascii_case("pr_curves")
+                || plugin.eq_ignore_ascii_case("pr_curve") =>
+        {
+            if let Some(array) = tensor.array(tensor_fields, generated_budget, Some(*pr_budget))? {
+                *pr_budget -= array.len();
                 reserve_items(items, 1)?;
                 items.push(Item::PrCurve { tag: name, array });
+            }
+        }
+        Value::Tensor if plugin.is_empty() || plugin.eq_ignore_ascii_case("tensors") => {
+            if let Some(value) = plugin.is_empty().then(|| tensor.number(true)).flatten() {
+                reserve_items(items, 1)?;
+                items.push(Item::Scalar { tag: name, value });
+            } else if let Some(array) = tensor.array(tensor_fields, generated_budget, None)? {
+                reserve_items(items, 1)?;
+                items.push(Item::Tensor { tag: name, array });
             }
         }
         _ => {}
@@ -572,6 +619,7 @@ struct Shape {
     rank: usize,
     first: u64,
     second: u64,
+    rest: Vec<u64>,
     not_singleton: bool,
     unknown_rank: bool,
 }
@@ -596,6 +644,7 @@ impl Shape {
                     match self.rank {
                         0 => self.first = size,
                         1 => self.second = size,
+                        rank if rank < MAX_NUMPY_RANK => self.rest.push(size),
                         _ => {}
                     }
                     self.rank += 1;
@@ -606,6 +655,13 @@ impl Shape {
             }
         }
         Ok(())
+    }
+
+    fn dimensions(&self) -> impl Iterator<Item = u64> + '_ {
+        [self.first, self.second]
+            .into_iter()
+            .take(self.rank.min(2))
+            .chain(self.rest.iter().copied())
     }
 }
 
@@ -707,19 +763,82 @@ impl<'a> Tensor<'a> {
         }
         Ok(())
     }
-    fn pr_array(&self, fields: &'a [u8], budget: &mut usize) -> Result<Option<Array<'a>>> {
+    fn array(
+        &self,
+        fields: &'a [u8],
+        generated_budget: &mut usize,
+        pr_budget: Option<usize>,
+    ) -> Result<Option<Array<'a>>> {
         let Some(spec) = numeric_dtype(self.dtype) else {
             return Ok(None);
         };
-        let mut shape = Vec::new();
-        let content = self.content;
-        let mut unknown_rank = false;
-        let mut invalid_values = false;
-        let mut values = Vec::new();
-        let part_width = match self.dtype {
-            8 | 18 => spec.source_width / 2,
-            _ => spec.source_width,
+        if self.shape.unknown_rank || self.shape.rank > MAX_NUMPY_RANK {
+            return Ok(None);
+        }
+        let mut nonzero_bytes = spec.width;
+        let mut empty = false;
+        for dim in self.shape.dimensions() {
+            if dim == 0 {
+                empty = true;
+            } else {
+                let Some(bytes) = usize::try_from(dim)
+                    .ok()
+                    .and_then(|dim| nonzero_bytes.checked_mul(dim))
+                    .filter(|&bytes| bytes <= isize::MAX as usize)
+                else {
+                    return Ok(None);
+                };
+                nonzero_bytes = bytes;
+            }
+        }
+        let byte_count = if empty { 0 } else { nonzero_bytes };
+        let count = byte_count / spec.width;
+        if pr_budget.is_some_and(|budget| count == 0 || count > budget) {
+            return Ok(None);
+        }
+        let data = if !self.content.is_empty() {
+            if self.content.len() != count * spec.source_width {
+                return Ok(None);
+            }
+            if self.dtype == 14 {
+                if byte_count > *generated_budget {
+                    return Ok(None);
+                }
+                *generated_budget -= byte_count;
+                let mut data = Vec::with_capacity(byte_count);
+                for bits in self.content.chunks_exact(2) {
+                    data.extend_from_slice(&[0, 0, bits[0], bits[1]]);
+                }
+                Cow::Owned(data)
+            } else {
+                Cow::Borrowed(self.content)
+            }
+        } else {
+            if byte_count > *generated_budget {
+                return Ok(None);
+            }
+            let Some(data) = self.repeated_array(fields, spec, byte_count)? else {
+                return Ok(None);
+            };
+            *generated_budget -= data.len();
+            Cow::Owned(data)
         };
+        Ok(Some(Array {
+            shape: self.shape.dimensions().collect(),
+            dtype: self.dtype,
+            data,
+        }))
+    }
+
+    fn repeated_array(
+        &self,
+        fields: &'a [u8],
+        spec: NumericDtype,
+        byte_count: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let (field_number, encoding) = spec.repeated;
+        let mut data = Vec::new();
+        let limit = byte_count.max(spec.width);
         let mut outer = Wire::new(fields);
         while let Some(tag) = outer.next()? {
             if tag != 66 {
@@ -728,136 +847,87 @@ impl<'a> Tensor<'a> {
             }
             let mut tensor = Wire::new(outer.bytes()?);
             while let Some(field) = tensor.next()? {
-                match field {
-                    18 => {
-                        let mut dims = Wire::new(tensor.bytes()?);
-                        while let Some(dim) = dims.next()? {
-                            match dim {
-                                18 => {
-                                    let mut size = Wire::new(dims.bytes()?);
-                                    let mut value = 0;
-                                    while let Some(part) = size.next()? {
-                                        if part == 8 {
-                                            value = size.varint()?;
-                                        } else {
-                                            size.skip(part, 0)?;
-                                        }
-                                    }
-                                    if value > i64::MAX as u64 {
-                                        return Ok(None);
-                                    }
-                                    if shape.len() >= MAX_NUMPY_RANK {
-                                        return Ok(None);
-                                    }
-                                    shape.push(value);
-                                }
-                                24 => unknown_rank = dims.varint()? != 0,
-                                _ => dims.skip(dim, 0)?,
-                            }
-                        }
+                if field >> 3 != field_number {
+                    tensor.skip(field, 0)?;
+                    continue;
+                }
+                let wire_type = field & 7;
+                if wire_type == 2 && encoding != 0 {
+                    let packed = tensor.bytes()?;
+                    let width = if encoding == 5 { 4 } else { 8 };
+                    if packed.len() % width != 0 {
+                        return Err(Error::UnexpectedEndOfBuffer);
                     }
-                    _ if content.is_empty() => {
-                        let (field_number, encoding) = spec.repeated;
-                        if field >> 3 != field_number {
-                            tensor.skip(field, 0)?;
-                            continue;
-                        }
-                        let mut push = |raw: u64| {
-                            if values.len() / spec.source_width == *budget
-                                || !fits_repeated(self.dtype, raw)
-                            {
-                                invalid_values = true;
-                            } else {
-                                values.extend_from_slice(&raw.to_le_bytes()[..part_width]);
-                            }
+                    if packed.len() > limit - data.len() {
+                        return Ok(None);
+                    }
+                    data.extend_from_slice(packed);
+                } else if wire_type == 2 || wire_type == encoding {
+                    let mut push = |raw: u64| {
+                        let width = match (self.dtype, encoding) {
+                            (_, 5) => 4,
+                            (_, 1) => 8,
+                            _ => spec.width,
                         };
-                        match field & 7 {
-                            2 => {
-                                let mut packed = Wire::new(tensor.bytes()?);
-                                while !packed.reader.is_eof() {
-                                    let raw = match encoding {
-                                        1 => packed.fixed64()?,
-                                        5 => packed.fixed32()? as u64,
-                                        _ => packed.varint()?,
-                                    };
-                                    push(raw);
-                                }
+                        if width > limit - data.len() || !fits_repeated(self.dtype, raw) {
+                            return false;
+                        }
+                        let raw = match self.dtype {
+                            10 => u64::from(raw != 0),
+                            14 => raw << 16,
+                            _ => raw,
+                        };
+                        data.extend_from_slice(&raw.to_le_bytes()[..width]);
+                        true
+                    };
+                    if wire_type == 2 {
+                        let mut packed = Wire::new(tensor.bytes()?);
+                        while !packed.reader.is_eof() {
+                            if !push(packed.varint()?) {
+                                return Ok(None);
                             }
-                            0 if encoding == 0 => push(tensor.varint()?),
-                            1 if encoding == 1 => push(tensor.fixed64()?),
-                            5 if encoding == 5 => push(tensor.fixed32()? as u64),
-                            _ => tensor.skip(field, 0)?,
+                        }
+                    } else {
+                        let raw = match encoding {
+                            1 => tensor.fixed64()?,
+                            5 => u64::from(tensor.fixed32()?),
+                            _ => tensor.varint()?,
+                        };
+                        if !push(raw) {
+                            return Ok(None);
                         }
                     }
-                    _ => tensor.skip(field, 0)?,
+                } else {
+                    tensor.skip(field, 0)?;
                 }
             }
         }
-        if unknown_rank || shape.len() > MAX_NUMPY_RANK {
-            return Ok(None);
-        }
-        let mut count = 1usize;
-        for &dim in &shape {
-            let Ok(dim) = usize::try_from(dim) else {
-                return Ok(None);
+        if byte_count == 0 {
+            return if data.is_empty() || data.len() == spec.width {
+                Ok(Some(Vec::new()))
+            } else {
+                Ok(None)
             };
-            let Some(next) = count.checked_mul(dim) else {
-                return Ok(None);
-            };
-            count = next;
         }
-        if count == 0 || count > MAX_PR_EVENT_CELLS || count > *budget {
+        if data.len() == byte_count {
+            return Ok(Some(data));
+        }
+        if data.len() != spec.width || byte_count > MAX_REPEATED_TENSOR_BYTES {
             return Ok(None);
         }
-        let Some(source_bytes) = count.checked_mul(spec.source_width) else {
-            return Ok(None);
-        };
-        let Some(byte_count) = count.checked_mul(spec.width) else {
-            return Ok(None);
-        };
-        let source = if !content.is_empty() {
-            if content.len() != source_bytes {
-                return Ok(None);
-            }
-            Cow::Borrowed(content)
-        } else if invalid_values {
-            return Ok(None);
-        } else if values.len() == source_bytes {
-            Cow::Owned(values)
-        } else if values.len() == spec.source_width && source_bytes > spec.source_width {
-            if byte_count > MAX_REPEATED_TENSOR_BYTES {
-                return Ok(None);
-            }
-            let mut repeated = Vec::with_capacity(source_bytes);
-            for _ in 0..count {
-                repeated.extend_from_slice(&values);
-            }
-            Cow::Owned(repeated)
-        } else {
-            return Ok(None);
-        };
-        let data = if self.dtype == 14 {
-            let mut widened = Vec::with_capacity(byte_count);
-            for bits in source.chunks_exact(2) {
-                let value = u16::from_le_bytes([bits[0], bits[1]]);
-                widened.extend_from_slice(&(u32::from(value) << 16).to_le_bytes());
-            }
-            Cow::Owned(widened)
-        } else if self.dtype == 10 {
-            Cow::Owned(source.iter().map(|&byte| u8::from(byte != 0)).collect())
-        } else {
-            source
-        };
-        *budget -= count;
-        Ok(Some(Array {
-            shape,
-            dtype: self.dtype,
-            data,
-        }))
+        data.reserve_exact(byte_count - data.len());
+        while data.len() < byte_count {
+            let bytes = data.len().min(byte_count - data.len());
+            data.extend_from_within(..bytes);
+        }
+        Ok(Some(data))
     }
 
-    fn number(&self) -> Option<Number> {
-        if self.shape.unknown_rank || self.shape.not_singleton {
+    fn number(&self, strict: bool) -> Option<Number> {
+        if self.shape.unknown_rank
+            || self.shape.not_singleton
+            || (strict && self.shape.rank > MAX_NUMPY_RANK)
+        {
             return None;
         }
         let (index, width) = match self.dtype {
@@ -876,7 +946,9 @@ impl<'a> Tensor<'a> {
         };
         let raw = if self.content.is_empty() {
             let repeated = self.numbers[index];
-            if repeated.count > 1 {
+            if repeated.count > 1
+                || (strict && (repeated.count == 0 || !fits_repeated(self.dtype, repeated.first)))
+            {
                 return None;
             }
             repeated.first
@@ -1133,32 +1205,34 @@ struct NumericDtype {
     width: usize,
     source_width: usize,
     npy: &'static str,
+    name: &'static str,
     repeated: (u32, u32),
 }
 
 fn numeric_dtype(dtype: u32) -> Option<NumericDtype> {
-    let (width, source_width, npy, repeated) = match dtype {
-        1 => (4, 4, "<f4", (5, 5)),
-        2 => (8, 8, "<f8", (6, 1)),
-        3 | 13 => (4, 4, "<i4", (7, 0)),
-        4 | 12 => (1, 1, "|u1", (7, 0)),
-        5 | 15 => (2, 2, "<i2", (7, 0)),
-        6 | 11 => (1, 1, "|i1", (7, 0)),
-        8 => (8, 8, "<c8", (9, 5)),
-        9 => (8, 8, "<i8", (10, 0)),
-        10 => (1, 1, "|b1", (11, 0)),
-        14 => (4, 2, "<f4", (13, 0)),
-        16 | 17 => (2, 2, "<u2", (7, 0)),
-        18 => (16, 16, "<c16", (12, 1)),
-        19 => (2, 2, "<f2", (13, 0)),
-        22 => (4, 4, "<u4", (16, 0)),
-        23 => (8, 8, "<u8", (17, 0)),
+    let (width, source_width, npy, name, repeated) = match dtype {
+        1 => (4, 4, "<f4", "float32", (5, 5)),
+        2 => (8, 8, "<f8", "float64", (6, 1)),
+        3 | 13 => (4, 4, "<i4", "int32", (7, 0)),
+        4 | 12 => (1, 1, "|u1", "uint8", (7, 0)),
+        5 | 15 => (2, 2, "<i2", "int16", (7, 0)),
+        6 | 11 => (1, 1, "|i1", "int8", (7, 0)),
+        8 => (8, 8, "<c8", "complex64", (9, 5)),
+        9 => (8, 8, "<i8", "int64", (10, 0)),
+        10 => (1, 1, "|b1", "bool", (11, 0)),
+        14 => (4, 2, "<f4", "float32", (13, 0)),
+        16 | 17 => (2, 2, "<u2", "uint16", (7, 0)),
+        18 => (16, 16, "<c16", "complex128", (12, 1)),
+        19 => (2, 2, "<f2", "float16", (13, 0)),
+        22 => (4, 4, "<u4", "uint32", (16, 0)),
+        23 => (8, 8, "<u8", "uint64", (17, 0)),
         _ => return None,
     };
     Some(NumericDtype {
         width,
         source_width,
         npy,
+        name,
         repeated,
     })
 }
@@ -1706,6 +1780,80 @@ mod tests {
             shape.extend(bytes_field(2, &encoded));
         }
         shape
+    }
+
+    #[test]
+    fn tensor_plugin_preserves_borrowed_numeric_content_and_zero_shapes() {
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &tensor_shape(&[2, 0, 3])));
+        let bytes = scalar_event(&pr_curve_value(b"empty", &tensor, b"tensors"));
+        let event = decode(&bytes).unwrap();
+        let [Item::Tensor { tag, array }] = event.items.as_slice() else {
+            panic!("expected numeric tensor array");
+        };
+        assert_eq!(*tag, "empty");
+        assert_eq!(array.shape(), &[2, 0, 3]);
+        assert_eq!(array.len(), 0);
+        let header = array.npy_header().unwrap();
+        assert!(
+            std::str::from_utf8(&header[10..])
+                .unwrap()
+                .contains("'shape': (2, 0, 3)")
+        );
+
+        let content = 2.5f32.to_le_bytes();
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &tensor_shape(&[1])));
+        tensor.extend(bytes_field(4, &content));
+        let bytes = scalar_event(&pr_curve_value(b"raw", &tensor, b"tensors"));
+        let event = decode(&bytes).unwrap();
+        let [Item::Tensor { array, .. }] = event.items.as_slice() else {
+            panic!("expected raw numeric tensor");
+        };
+        assert!(matches!(&array.data, Cow::Borrowed(_)));
+        assert_eq!(array.clone().into_bytes().as_ref(), &content);
+    }
+
+    #[test]
+    fn tensor_plugin_preserves_rank_zero_numpy_shape() {
+        let mut tensor = vec![8, 1, 34, 4];
+        tensor.extend(3.5f32.to_le_bytes());
+        let bytes = scalar_event(&pr_curve_value(b"scalar", &tensor, b"tensors"));
+        let event = decode(&bytes).unwrap();
+        let [Item::Tensor { array, .. }] = event.items.as_slice() else {
+            panic!("expected rank-zero numeric tensor");
+        };
+        assert!(array.shape().is_empty());
+        assert_eq!(array.len(), 1);
+        let npy = array.clone().npy().unwrap();
+        assert!(
+            std::str::from_utf8(&npy[10..])
+                .unwrap()
+                .contains("'shape': (),")
+        );
+    }
+
+    #[test]
+    fn tensor_plugin_rejects_content_that_cannot_fill_shape() {
+        let mut tensor = vec![8, 1];
+        tensor.extend(bytes_field(2, &tensor_shape(&[2])));
+        tensor.extend(bytes_field(4, &1.0f32.to_le_bytes()));
+        let bytes = scalar_event(&pr_curve_value(b"mismatch", &tensor, b"tensors"));
+        assert!(decode(&bytes).unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn unnamed_rank_zero_numeric_tensor_remains_a_scalar() {
+        let mut tensor = vec![8, 1, 34, 4];
+        tensor.extend(3.5f32.to_le_bytes());
+        let bytes = scalar_event(&bytes_field(8, &tensor));
+        assert!(matches!(
+            decode(&bytes).unwrap().items.as_slice(),
+            [Item::Scalar {
+                value: Number::Float(3.5),
+                ..
+            }]
+        ));
     }
 
     #[test]

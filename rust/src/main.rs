@@ -5,6 +5,7 @@ mod pr_curve;
 mod record;
 mod source;
 mod table;
+mod tensor;
 mod view;
 mod visual;
 

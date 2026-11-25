@@ -105,6 +105,7 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - Encoded images and video clips retain their original bytes, and GIF images appear under `videos/`.
 - Scalar rows appear in JSON and TSV, with epochs from scalar markers.
 - Legacy audio summaries and TensorFlow 2 clip tensors expose the original audio bytes under `audio/`.
+- Ordinary numeric tensors expose JSON and NPY with their shape and dtype.
 - Histogram bucket and percentile tables default to JSON, TSV, and NPZ, with a comma-separated `--histogram-format`
   selection from `json,tsv,npz,csv`.
 - Precision-recall curves from numeric tensors expose JSON and TSV, with the original NPY array available through

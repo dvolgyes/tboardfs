@@ -12,7 +12,7 @@ use fuser::{
 use rayon::ThreadPool;
 
 use crate::source::{Root, Shard};
-use crate::view::{self, Content, Dir, Entry};
+use crate::view::{self, Content, Dir, Entry, Npy, NpyBody, Span};
 
 const TTL: Duration = Duration::from_secs(60);
 
@@ -236,6 +236,66 @@ impl Mount {
         }
         Ok(())
     }
+
+    fn read_span(
+        &self,
+        ino: INodeNo,
+        span: &Span,
+        offset: u64,
+        size: usize,
+        prefix: &[u8],
+        reply: ReplyData,
+    ) {
+        let mut buffer = self.read_buf.lock().unwrap();
+        let output = read_space(&mut buffer, size);
+        output[..prefix.len()].copy_from_slice(prefix);
+        match span
+            .source
+            .read(&mut output[prefix.len()..], span.offset + offset)
+        {
+            Ok(()) => reply.data(output),
+            Err(err) => read_error(ino, err, reply),
+        }
+    }
+
+    fn read_npy(&self, ino: INodeNo, file: &Npy, offset: usize, size: usize, reply: ReplyData) {
+        let tail = offset.saturating_sub(file.header.len());
+        let prefix = file.header.get(offset..).unwrap_or_default();
+        let prefix = &prefix[..prefix.len().min(size)];
+        match &file.body {
+            NpyBody::Span(span) if prefix.len() == size => match span.source.check() {
+                Ok(()) => reply.data(prefix),
+                Err(err) => read_error(ino, err, reply),
+            },
+            NpyBody::Span(span) => self.read_span(ino, span, tail as u64, size, prefix, reply),
+            NpyBody::Bytes(data) => {
+                let data = &data[tail..][..size - prefix.len()];
+                if prefix.is_empty() {
+                    reply.data(data);
+                } else if data.is_empty() {
+                    reply.data(prefix);
+                } else {
+                    let mut buffer = self.read_buf.lock().unwrap();
+                    let output = read_space(&mut buffer, size);
+                    output[..prefix.len()].copy_from_slice(prefix);
+                    output[prefix.len()..].copy_from_slice(data);
+                    reply.data(output);
+                }
+            }
+        }
+    }
+}
+
+fn read_space(buffer: &mut Vec<u8>, size: usize) -> &mut [u8] {
+    if buffer.len() < size {
+        buffer.resize(size, 0);
+    }
+    &mut buffer[..size]
+}
+
+fn read_error(ino: INodeNo, err: io::Error, reply: ReplyData) {
+    eprintln!("tboardfs-rust: reading inode {}: {err}", ino.0);
+    reply.error(Errno::EIO);
 }
 
 impl Filesystem for Mount {
@@ -341,24 +401,8 @@ impl Filesystem for Mount {
         }
         match content {
             Content::Bytes(data) => reply.data(&data[offset as usize..][..size]),
-            Content::Span {
-                source,
-                offset: start,
-                ..
-            } => {
-                let mut buffer = self.read_buf.lock().unwrap();
-                if buffer.len() < size {
-                    buffer.resize(size, 0);
-                }
-                let data = &mut buffer[..size];
-                match source.read(data, start + offset) {
-                    Ok(()) => reply.data(data),
-                    Err(err) => {
-                        eprintln!("tboardfs-rust: reading inode {}: {err}", ino.0);
-                        reply.error(Errno::EIO);
-                    }
-                }
-            }
+            Content::Span(span) => self.read_span(ino, span, offset, size, &[], reply),
+            Content::Npy(file) => self.read_npy(ino, file, offset as usize, size, reply),
         }
     }
 }

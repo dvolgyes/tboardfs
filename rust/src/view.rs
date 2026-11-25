@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write;
@@ -14,22 +15,57 @@ use crate::pr_curve;
 use crate::record;
 use crate::source::{Root, Shard, Source};
 use crate::table::{self, Format};
+use crate::tensor;
 use crate::visual;
 
 pub(crate) enum Content {
     Bytes(Vec<u8>),
-    Span {
-        source: Arc<Source>,
-        offset: u64,
-        len: u64,
-    },
+    Span(Span),
+    Npy(Box<Npy>),
 }
 
 impl Content {
     pub fn len(&self) -> u64 {
         match self {
             Self::Bytes(data) => data.len() as u64,
-            Self::Span { len, .. } => *len,
+            Self::Span(span) => span.len,
+            Self::Npy(file) => file.header.len() as u64 + file.body.len(),
+        }
+    }
+}
+
+pub(crate) struct Span {
+    pub source: Arc<Source>,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl Span {
+    fn payload(source: &Arc<Source>, frame: &record::Frame<'_>, data: &[u8]) -> Self {
+        let offset = data.as_ptr() as usize - frame.data.as_ptr() as usize;
+        Self {
+            source: source.clone(),
+            offset: frame.offset + 12 + offset as u64,
+            len: data.len() as u64,
+        }
+    }
+}
+
+pub(crate) struct Npy {
+    pub header: Vec<u8>,
+    pub body: NpyBody,
+}
+
+pub(crate) enum NpyBody {
+    Bytes(Vec<u8>),
+    Span(Span),
+}
+
+impl NpyBody {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(data) => data.len() as u64,
+            Self::Span(span) => span.len,
         }
     }
 }
@@ -272,11 +308,11 @@ fn index_shard(
                 if options.raw {
                     index.dir.dir("raw".into()).dir(name.clone()).file(
                         format!("{:020}.tfrecord", frame.offset),
-                        Content::Span {
+                        Content::Span(Span {
                             source: source.clone(),
                             offset: frame.offset,
                             len: frame.data.len() as u64 + 16,
-                        },
+                        }),
                     );
                 }
                 let Some(event) = event else {
@@ -332,16 +368,9 @@ fn index_shard(
                                 write!(name, "_v{value_ordinal}").expect("formatting a string");
                             }
                             write!(name, ".{ext}").expect("formatting a string");
-                            let offset = frame.offset
-                                + 12
-                                + (data.as_ptr() as usize - frame.data.as_ptr() as usize) as u64;
                             index.dir.dir(tab.into()).tag(tag).store_file(
                                 name,
-                                Content::Span {
-                                    source: source.clone(),
-                                    offset,
-                                    len: data.len() as u64,
-                                },
+                                Content::Span(Span::payload(&source, &frame, data)),
                                 true,
                             );
                         }
@@ -376,6 +405,27 @@ fn index_shard(
                                     true,
                                 );
                             }
+                        }
+                        Item::Tensor { tag, array } if supported_tag(tag) => {
+                            let json = tensor::json(&array)?;
+                            let header = array.npy_header()?;
+                            let body = match array.into_bytes() {
+                                Cow::Borrowed(data) if !data.is_empty() => {
+                                    NpyBody::Span(Span::payload(&source, &frame, data))
+                                }
+                                data => NpyBody::Bytes(data.into_owned()),
+                            };
+                            let dir = index.dir.dir("tensors".into()).tag(tag);
+                            if let Some(json) = json {
+                                dir.store_file(format!("{step:06}.json"), Content::Bytes(json), true);
+                            } else {
+                                eprintln!("tboardfs-rust: tensor {tag:?} at step {step} exceeds the nested JSON array limit");
+                            }
+                            dir.store_file(
+                                format!("{step:06}.npy"),
+                                Content::Npy(Box::new(Npy { header, body })),
+                                true,
+                            );
                         }
                         _ => {}
                     }
