@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use rayon::ThreadPool;
 
-use crate::event::{self, Item, Number};
+use crate::event::{self, Item, Media, Number};
 use crate::histogram::{self, Observation};
 use crate::pr_curve;
 use crate::record;
 use crate::source::{Root, Shard, Source};
 use crate::table::{self, Format};
+use crate::visual;
 
 pub(crate) enum Content {
     Bytes(Vec<u8>),
@@ -138,21 +139,21 @@ fn supported_tag(tag: &str) -> bool {
     tag.len() <= 16 * 1024 && tag.bytes().filter(|&byte| byte == b'/').take(128).count() < 128
 }
 
-fn image_ext(data: &[u8]) -> &'static str {
-    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "png"
-    } else if data.starts_with(b"\xff\xd8\xff") {
-        "jpg"
-    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-        "gif"
-    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
-        "webp"
-    } else if data.starts_with(b"BM") {
-        "bmp"
-    } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
-        "tiff"
+fn media_ext(data: &[u8]) -> &'static str {
+    if let Some(ext) = visual::extension(data) {
+        return ext;
+    }
+    let ext = audio_ext(data);
+    if ext == "bin"
+        && !data.is_empty()
+        && data
+            .iter()
+            .all(|&b| b >= 32 && b != 127 || matches!(b, 9 | 10 | 12 | 13))
+        && std::str::from_utf8(data).is_ok()
+    {
+        "txt"
     } else {
-        "bin"
+        ext
     }
 }
 
@@ -196,7 +197,7 @@ fn audio_ext(data: &[u8]) -> &'static str {
     } else if data.starts_with(b"\x1a\x45\xdf\xa3") {
         "webm"
     } else {
-        image_ext(data)
+        "bin"
     }
 }
 
@@ -287,7 +288,8 @@ fn index_shard(
                 if first.is_none() && event.has_values {
                     first = Some(time);
                 }
-                let mut audio_names = std::collections::BTreeSet::new();
+                let multiple = event.items.len() > 1;
+                let mut media_names = std::collections::BTreeSet::new();
                 for item in event.items {
                     match item {
                         Item::Scalar { tag, value } if supported_tag(tag) => {
@@ -303,25 +305,44 @@ fn index_shard(
                                 index.scalars.insert(tag.to_owned(), vec![row]);
                             }
                         }
-                        Item::Image { tag, data, sample } if supported_tag(tag) => {
-                            let ext = image_ext(data);
-                            let kind = if ext == "gif" { "videos" } else { "images" };
+                        Item::Media {
+                            kind,
+                            tag,
+                            data,
+                            sample,
+                            value_ordinal,
+                        } if supported_tag(tag) => {
+                            let ext = media_ext(data);
+                            let tab = match kind {
+                                Media::Image if ext != "gif" => "images",
+                                Media::Audio => "audio",
+                                Media::Image | Media::Video => "videos",
+                            };
                             let mut name = format!("{step:06}");
-                            if let Some((sample, count)) = sample {
-                                let width = (count - 1).checked_ilog10().unwrap_or(0) as usize + 1;
+                            let suffix = sample.map(|(sample, count)| {
+                                (
+                                    sample,
+                                    (count - 1).checked_ilog10().unwrap_or(0) as usize + 1,
+                                )
+                            });
+                            if let Some((sample, width)) = suffix {
                                 write!(name, "_{sample:0width$}").expect("formatting a string");
+                            }
+                            if multiple && !media_names.insert((tab, tag, suffix, ext)) {
+                                write!(name, "_v{value_ordinal}").expect("formatting a string");
                             }
                             write!(name, ".{ext}").expect("formatting a string");
                             let offset = frame.offset
                                 + 12
                                 + (data.as_ptr() as usize - frame.data.as_ptr() as usize) as u64;
-                            index.dir.dir(kind.into()).tag(tag).file(
+                            index.dir.dir(tab.into()).tag(tag).store_file(
                                 name,
                                 Content::Span {
                                     source: source.clone(),
                                     offset,
                                     len: data.len() as u64,
                                 },
+                                true,
                             );
                         }
                         Item::Histogram { tag, buckets }
@@ -355,40 +376,6 @@ fn index_shard(
                                     true,
                                 );
                             }
-                        }
-                        Item::Audio {
-                            tag,
-                            data,
-                            sample,
-                            value_ordinal,
-                        } if supported_tag(tag) => {
-                            let ext = audio_ext(data);
-                            let mut name = format!("{step:06}");
-                            let suffix = sample.map(|(sample, count)| {
-                                (
-                                    sample,
-                                    (count - 1).checked_ilog10().unwrap_or(0) as usize + 1,
-                                )
-                            });
-                            if let Some((sample, width)) = suffix {
-                                write!(name, "_{sample:0width$}").expect("formatting a string");
-                            }
-                            if !audio_names.insert((tag, suffix, ext)) {
-                                write!(name, "_v{value_ordinal}").expect("formatting a string");
-                            }
-                            write!(name, ".{ext}").expect("formatting a string");
-                            let offset = frame.offset
-                                + 12
-                                + (data.as_ptr() as usize - frame.data.as_ptr() as usize) as u64;
-                            index.dir.dir("audio".into()).tag(tag).store_file(
-                                name,
-                                Content::Span {
-                                    source: source.clone(),
-                                    offset,
-                                    len: data.len() as u64,
-                                },
-                                true,
-                            );
                         }
                         _ => {}
                     }

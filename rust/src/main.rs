@@ -6,6 +6,7 @@ mod record;
 mod source;
 mod table;
 mod view;
+mod visual;
 
 use std::io;
 use std::path::PathBuf;

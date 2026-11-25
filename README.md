@@ -102,8 +102,8 @@ RUSTFLAGS="-Ctarget-feature=+crt-static" \
 
 The static executable still needs kernel FUSE support and `fusermount3`.
 
-- The mount exposes encoded images, GIFs under `videos/`, and scalar rows in JSON and TSV, with epochs from scalar
-  markers.
+- Encoded images and video clips retain their original bytes, and GIF images appear under `videos/`.
+- Scalar rows appear in JSON and TSV, with epochs from scalar markers.
 - Legacy audio summaries and TensorFlow 2 clip tensors expose the original audio bytes under `audio/`.
 - Histogram bucket and percentile tables default to JSON, TSV, and NPZ, with a comma-separated `--histogram-format`
   selection from `json,tsv,npz,csv`.

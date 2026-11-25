@@ -23,12 +23,8 @@ pub(crate) enum Item<'a> {
         tag: &'a str,
         value: Number,
     },
-    Image {
-        tag: &'a str,
-        data: &'a [u8],
-        sample: Option<(usize, usize)>,
-    },
-    Audio {
+    Media {
+        kind: Media,
         tag: &'a str,
         data: &'a [u8],
         sample: Option<(usize, usize)>,
@@ -42,6 +38,43 @@ pub(crate) enum Item<'a> {
         tag: &'a str,
         array: Array<'a>,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Media {
+    Image,
+    Audio,
+    Video,
+}
+
+impl Media {
+    fn plugin(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("images") {
+            Some(Self::Image)
+        } else if name.eq_ignore_ascii_case("audio") {
+            Some(Self::Audio)
+        } else if name.eq_ignore_ascii_case("videos") || name.eq_ignore_ascii_case("video") {
+            Some(Self::Video)
+        } else {
+            None
+        }
+    }
+}
+
+fn media_item<'a>(
+    kind: Media,
+    tag: &'a str,
+    data: &'a [u8],
+    sample: Option<(usize, usize)>,
+    ordinal: usize,
+) -> Item<'a> {
+    Item::Media {
+        kind,
+        tag,
+        data,
+        sample,
+        value_ordinal: ordinal,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -361,28 +394,24 @@ fn value<'a>(
             reserve_items(items, 1)?;
             items.push(Item::Scalar { tag: name, value });
         }
-        Value::Image(Some(data)) if !data.is_empty() => {
-            reserve_items(items, 1)?;
-            items.push(Item::Image {
-                tag: name,
-                data,
-                sample: None,
-            });
-        }
-        Value::Audio(Some(data)) if !data.is_empty() => {
-            reserve_items(items, 1)?;
-            items.push(Item::Audio {
-                tag: name,
-                data,
-                sample: None,
-                value_ordinal: ordinal,
-            });
-        }
-        Value::Tensor if tensor.dtype == DT_STRING => {
-            if plugin == "audio" {
-                tensor.audio(tensor_fields, name, ordinal, items)?;
+        Value::Image(Some(data)) | Value::Audio(Some(data)) if !data.is_empty() => {
+            let kind = if matches!(active, Value::Image(_)) {
+                Media::Image
             } else {
-                tensor.images(tensor_fields, plugin, name, items)?;
+                Media::Audio
+            };
+            reserve_items(items, 1)?;
+            items.push(media_item(kind, name, data, None, ordinal));
+        }
+        Value::Tensor
+            if tensor.dtype == DT_STRING || Media::plugin(plugin) == Some(Media::Video) =>
+        {
+            let kind = Media::plugin(plugin).or_else(|| {
+                (plugin.is_empty() && tensor.content.is_empty() && !tensor.not_image_envelope)
+                    .then_some(Media::Image)
+            });
+            if let Some(kind) = kind {
+                tensor.media(tensor_fields, kind, name, ordinal, items)?;
             }
         }
         Value::Tensor if plugin == "scalars" => {
@@ -630,7 +659,6 @@ struct Tensor<'a> {
     shape: Shape,
     numbers: [Repeated; 8],
     strings: usize,
-    empty_image: bool,
     not_image_envelope: bool,
 }
 
@@ -647,7 +675,6 @@ impl<'a> Tensor<'a> {
                     if self.strings < 2 {
                         self.not_image_envelope |= !dimension(data);
                     } else {
-                        self.empty_image |= data.is_empty();
                         self.not_image_envelope |= !image_signature(data);
                     }
                     self.strings += 1;
@@ -1041,72 +1068,40 @@ impl<'a> Tensor<'a> {
         Ok(Some(buckets))
     }
 
-    fn images(
+    fn media(
         &self,
         fields: &'a [u8],
-        plugin: &str,
+        kind: Media,
         name: &'a str,
+        ordinal: usize,
         items: &mut Vec<Item<'a>>,
     ) -> Result<()> {
-        if !self.content.is_empty()
-            || self.shape.unknown_rank
-            || self.shape.rank != 1
-            || self.shape.first != self.strings as u64
-            || self.strings < 3
-            || self.empty_image
-            || !(plugin == "images" || (plugin.is_empty() && !self.not_image_envelope))
-        {
-            return Ok(());
-        }
-        let total = self.strings - 2;
-        reserve_items(items, total)?;
-        let mut values = Wire::new(fields);
-        let mut index = 0;
-        while let Some(tag) = values.next()? {
-            if tag != 66 {
-                values.skip(tag, 0)?;
-                continue;
+        let vector = !self.shape.unknown_rank
+            && self.shape.rank == 1
+            && self.shape.first == self.strings as u64;
+        let (skip, stride) = match kind {
+            Media::Image if vector && self.strings >= 2 => (2, 1),
+            Media::Audio if vector => (0, 1),
+            Media::Audio
+                if !self.shape.unknown_rank
+                    && self.shape.rank == 2
+                    && self.shape.second == 2
+                    && self.shape.first.checked_mul(2) == Some(self.strings as u64) =>
+            {
+                (0, 2)
             }
-            let mut tensor = Wire::new(values.bytes()?);
-            while let Some(field) = tensor.next()? {
-                if field != 66 {
-                    tensor.skip(field, 0)?;
-                    continue;
-                }
-                let data = tensor.bytes()?;
-                if index >= 2 {
-                    items.push(Item::Image {
-                        tag: name,
-                        data,
-                        sample: (total > 1).then_some((index - 2, total)),
-                    });
-                }
-                index += 1;
+            Media::Video if !self.content.is_empty() => {
+                reserve_items(items, 1)?;
+                items.push(media_item(kind, name, self.content, None, ordinal));
+                return Ok(());
             }
-        }
-        Ok(())
-    }
-    fn audio(
-        &self,
-        fields: &'a [u8],
-        name: &'a str,
-        value_ordinal: usize,
-        items: &mut Vec<Item<'a>>,
-    ) -> Result<()> {
-        if self.shape.unknown_rank || self.strings == 0 {
-            return Ok(());
-        }
-        let stride = if self.shape.rank == 1 && self.shape.first == self.strings as u64 {
-            1
-        } else if self.shape.rank == 2
-            && self.shape.second == 2
-            && self.shape.first.checked_mul(2) == Some(self.strings as u64)
-        {
-            2
-        } else {
-            return Ok(());
+            Media::Video => (0, 1),
+            _ => return Ok(()),
         };
-        let total = self.strings / stride;
+        let total = (self.strings - skip) / stride;
+        if total == 0 {
+            return Ok(());
+        }
         reserve_items(items, total)?;
         let mut values = Wire::new(fields);
         let mut index = 0;
@@ -1122,13 +1117,9 @@ impl<'a> Tensor<'a> {
                     continue;
                 }
                 let data = tensor.bytes()?;
-                if index % stride == 0 {
-                    items.push(Item::Audio {
-                        tag: name,
-                        data,
-                        sample: (total > 1).then_some((index / stride, total)),
-                        value_ordinal,
-                    });
+                if index >= skip && (index - skip) % stride == 0 {
+                    let sample = (total > 1).then_some(((index - skip) / stride, total));
+                    items.push(media_item(kind, name, data, sample, ordinal));
                 }
                 index += 1;
             }
@@ -1352,7 +1343,13 @@ mod tests {
         let event = decode(&data).unwrap();
         assert_eq!(event.items.len(), 1);
         match event.items[0] {
-            Item::Image { tag, data, sample } => {
+            Item::Media {
+                kind: Media::Image,
+                tag,
+                data,
+                sample,
+                ..
+            } => {
                 assert_eq!(tag, "train/example");
                 assert_eq!(data, b"\x89PNG\r\n\x1a\npixels");
                 assert_eq!(sample, None);
@@ -1377,7 +1374,11 @@ mod tests {
         assert_eq!(event.items.len(), 2);
         for (index, item) in event.items.iter().enumerate() {
             match item {
-                Item::Image { sample, .. } => assert_eq!(*sample, Some((index, 2))),
+                Item::Media {
+                    kind: Media::Image,
+                    sample,
+                    ..
+                } => assert_eq!(*sample, Some((index, 2))),
                 _ => panic!("expected TF2 image"),
             }
         }
@@ -1392,8 +1393,12 @@ mod tests {
         let event = decode(&data).unwrap();
         assert_eq!(event.items.len(), 1);
         match event.items[0] {
-            Item::Audio {
-                tag, data, sample, ..
+            Item::Media {
+                kind: Media::Audio,
+                tag,
+                data,
+                sample,
+                ..
             } => {
                 assert_eq!(tag, "train/audio");
                 assert_eq!(data, b"RIFF\x00\x00\x00\x00WAVEaudio");
@@ -1420,7 +1425,12 @@ mod tests {
         assert_eq!(event.items.len(), 2);
         for (index, item) in event.items.iter().enumerate() {
             match item {
-                Item::Audio { data, sample, .. } => {
+                Item::Media {
+                    kind: Media::Audio,
+                    data,
+                    sample,
+                    ..
+                } => {
                     assert_eq!(*data, [b"first clip".as_slice(), b"second clip"][index]);
                     assert_eq!(*sample, Some((index, 2)));
                 }
@@ -1458,7 +1468,12 @@ mod tests {
         let event = decode(&data).unwrap();
         assert_eq!(event.items.len(), 1);
         match event.items[0] {
-            Item::Audio { data, sample, .. } => {
+            Item::Media {
+                kind: Media::Audio,
+                data,
+                sample,
+                ..
+            } => {
                 assert!(data.is_empty());
                 assert_eq!(sample, None);
             }
