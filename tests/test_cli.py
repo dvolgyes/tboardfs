@@ -16,13 +16,26 @@ from tboardfs.mounted import MountedTensorBoardFS
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def test_mount_cli_defaults_to_background(tmp_path: Path, monkeypatch: Any) -> None:
-    """The FUSE mount command runs in background mode by default."""
+@pytest.mark.parametrize(
+    ("options", "recommend"),
+    [
+        ([], True),
+        (["--disk-index-size-mb", "1"], True),
+        (["--disk-index"], False),
+        (["--quiet"], False),
+        (["--loglevel", "WARNING"], False),
+    ],
+)
+def test_mount_cli_defaults_to_background(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: list[str], recommend: bool
+) -> None:
+    """A background mount recommends disk indexing only when applicable."""
     source = tmp_path / "runs"
     mountpoint = tmp_path / "mnt"
     source.mkdir()
     mountpoint.mkdir()
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     fuse_calls: list[dict[str, Any]] = []
 
     def capture_fuse(*args: Any, **kwargs: Any) -> None:
@@ -39,9 +52,9 @@ def test_mount_cli_defaults_to_background(tmp_path: Path, monkeypatch: Any) -> N
 
     monkeypatch.setattr(cli, "mount", capture_fuse)
 
-    result = CliRunner().invoke(cli.main, ["runs", "mnt"])
+    result = CliRunner().invoke(cli.main, ["runs", "mnt", *options])
 
-    assert result.exit_code == 0
+    assert result.exit_code == 0, result.output
     assert fuse_calls == [
         {
             "source": source,
@@ -50,7 +63,13 @@ def test_mount_cli_defaults_to_background(tmp_path: Path, monkeypatch: Any) -> N
             "ro": True,
         }
     ]
-    assert result.stderr == ""
+    assert result.stdout == ""
+    if recommend:
+        assert result.stderr.count("\n") == 1
+        assert "| INFO |" in result.stderr
+        assert "--disk-index" in result.stderr
+    else:
+        assert result.stderr == ""
 
 
 def test_mount_cli_foreground_warns_that_background_is_preferred(

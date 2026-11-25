@@ -123,6 +123,7 @@ The mount indexes other event files when you access their run's contents.
 | `-j N`, `--index-workers N` | `4` | Maximum workers per cold file index. |
 | `--disk-index` | off | Reuse verified per-file indexes across mounts. |
 | `--disk-index-size-mb N` | `2048` | Disk budget in MiB for saved index payloads; does not enable the disk index by itself. |
+| `-q`, `--quiet` | off | Hide the disk index recommendation. |
 | `--root-owner` / `--user-owner` | `--root-owner` | Owner of all files and directories: root, or the user who mounts. |
 | `--foreground` / `--background` | `--background` | Stay in the terminal, or detach. |
 | `--logfile FILE` | none | Write the log to FILE. |
@@ -131,8 +132,12 @@ The mount indexes other event files when you access their run's contents.
 Each of `--scalar-format` and `--histogram-format` replaces its default with a comma-separated list of `json`, `tsv`,
 `csv` and `npz`.
 
-In the background, the log goes only to `--logfile`. Without `--logfile`, you do not see the warnings about damaged
-data; use `--logfile` or `--foreground` when you need them.
+If the disk index is off, tboardfs logs an INFO recommendation to use `--disk-index` at startup, even in background
+mode.
+
+In background mode, all other log messages go only to `--logfile`.
+
+Without `--logfile`, use `--foreground` to see warnings about damaged data.
 
 **Storage:** The default is `$XDG_CACHE_HOME/tboardfs/indexes-v1`, or `~/.cache/tboardfs/indexes-v1` when no absolute
 XDG cache directory is configured.

@@ -92,6 +92,7 @@ from tboardfs.stdlib_logging import StdlibToLoguru
     help="Owner of every file and directory: root, or the user who mounts.",
 )
 @click.option("--logfile", type=click.Path(dir_okay=False))
+@click.option("-q", "--quiet", is_flag=True, help="Hide the disk index recommendation.")
 @LOGLEVEL
 def main(
     **params: object,
@@ -115,7 +116,13 @@ def main(
     logfile_path = Path(logfile).resolve() if logfile is not None else None
     loglevel = cast(str, params["loglevel"])
     foreground = cast(bool, params["foreground"])
-    _configure_logging(logfile_path, loglevel, foreground)
+    disk_index = cast(bool, params["disk_index"])
+    _configure_logging(
+        logfile_path,
+        loglevel,
+        foreground,
+        recommend_disk_index=not disk_index and not params["quiet"],
+    )
     if foreground:
         logger.info(
             "background mode is usually preferred; foreground mode is recommended "
@@ -137,7 +144,7 @@ def main(
         cache_size_mb=cast(int, params["cache_size_mb"]),
         owner=(0, 0) if params["root_owner"] else (os.getuid(), os.getgid()),
         index_workers=cast(int, params["index_workers"]),
-        disk_index=cast(bool, params["disk_index"]),
+        disk_index=disk_index,
         disk_index_size_mb=cast(int, params["disk_index_size_mb"]),
         raw=cast(bool, params["raw"]),
     )
@@ -166,11 +173,28 @@ def _number(value: float, *, finite: bool = False) -> float:
     return value
 
 
-def _configure_logging(logfile: Path | None, loglevel: str, foreground: bool) -> None:
-    """Configure loguru output for the CLI."""
+def _configure_logging(
+    logfile: Path | None,
+    loglevel: str,
+    foreground: bool,
+    *,
+    recommend_disk_index: bool,
+) -> None:
+    """Configure Loguru and show the optional startup recommendation."""
     logger.remove()
-    if foreground:
-        logger.add(sys.stderr, level=loglevel.upper(), format=LOG_FORMAT)
+    level = loglevel.upper()
+    screen = (
+        logger.add(sys.stderr, level=level, format=LOG_FORMAT)
+        if foreground or recommend_disk_index
+        else None
+    )
     if logfile is not None:
-        logger.add(logfile, level=loglevel.upper(), format=LOG_FORMAT)
+        logger.add(logfile, level=level, format=LOG_FORMAT)
+    if recommend_disk_index:
+        logger.info(
+            "Use --disk-index to reuse verified indexes and significantly speed up "
+            "indexing on later mounts."
+        )
+    if not foreground and screen is not None:
+        logger.remove(screen)
     StdlibToLoguru.install()
