@@ -6,9 +6,25 @@ use crate::table::write_json_string;
 const MAX_EMPTY_ARRAY_NODES: usize = 65_536;
 
 pub(crate) fn json(array: &Array<'_>) -> io::Result<Option<Vec<u8>>> {
-    json_array(array.dtype_name(), array.shape(), array.len(), |i| {
-        array.cell(i)
-    })
+    let dtype = array.dtype_name();
+    let shape = array.shape();
+    let len = array.len();
+    let bytes = array.as_bytes();
+    match dtype {
+        "float32" => json_values(dtype, shape, len, |output, i| {
+            let start = i * size_of::<f32>();
+            let value = f32::from_le_bytes(bytes[start..][..4].try_into().unwrap());
+            write_float(output, f64::from(value));
+            Ok(())
+        }),
+        "float64" => json_values(dtype, shape, len, |output, i| {
+            let start = i * size_of::<f64>();
+            let value = f64::from_le_bytes(bytes[start..][..8].try_into().unwrap());
+            write_float(output, value);
+            Ok(())
+        }),
+        _ => json_array(dtype, shape, len, |i| array.cell(i)),
+    }
 }
 
 pub(crate) fn json_array<'a>(
@@ -16,6 +32,15 @@ pub(crate) fn json_array<'a>(
     shape: &[u64],
     len: usize,
     cell: impl Fn(usize) -> Cell<'a>,
+) -> io::Result<Option<Vec<u8>>> {
+    json_values(dtype, shape, len, |output, i| write_cell(output, cell(i)))
+}
+
+fn json_values(
+    dtype: &str,
+    shape: &[u64],
+    len: usize,
+    write_value: impl Fn(&mut Vec<u8>, usize) -> io::Result<()>,
 ) -> io::Result<Option<Vec<u8>>> {
     let zero = shape.iter().position(|&dim| dim == 0);
     if !valid_shape(shape, zero) {
@@ -32,7 +57,7 @@ pub(crate) fn json_array<'a>(
     output.extend_from_slice(dtype.as_bytes());
     output.extend_from_slice(b"\",\"values\":");
     let mut index = 0;
-    write_values(&mut output, &cell, shape, &mut index)?;
+    write_values(&mut output, &write_value, shape, &mut index)?;
     debug_assert_eq!(index, len);
     output.extend_from_slice(b"}\n");
     Ok(Some(output))
@@ -67,21 +92,21 @@ fn comma(output: &mut Vec<u8>, needed: bool) {
     }
 }
 
-fn write_values<'a>(
+fn write_values(
     output: &mut Vec<u8>,
-    cell: &impl Fn(usize) -> Cell<'a>,
+    write_value: &impl Fn(&mut Vec<u8>, usize) -> io::Result<()>,
     shape: &[u64],
     index: &mut usize,
 ) -> io::Result<()> {
     let Some((&dim, rest)) = shape.split_first() else {
-        write_cell(output, cell(*index))?;
+        write_value(output, *index)?;
         *index += 1;
         return Ok(());
     };
     output.push(b'[');
     for child in 0..dim {
         comma(output, child != 0);
-        write_values(output, cell, rest, index)?;
+        write_values(output, write_value, rest, index)?;
     }
     output.push(b']');
     Ok(())

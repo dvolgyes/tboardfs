@@ -121,8 +121,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
   reports and raw TFRecord paths use the Unix epoch.
 - Virtual paths escape reserved characters and shorten long names. The mount lists the original names in
   `.tboardfs-names.json`. A source folder gets a `~2` suffix only when its name conflicts with an existing entry.
-- Without a disk index, the mount starts indexing the newest run in the background with up to four parser workers by
-  default (`--index-workers N`).
+- Without a disk index, the mount starts indexing the newest run in the background with up to four index workers by
+  default (`--index-workers N`) and shares that work with initial requests for the same run snapshot.
 - Every directory that directly contains event files exposes `llms.txt` and `catalog.json`. Runs with a visible epoch
   view also expose `epochs.json` and `epochs.tsv`.
 - The mount exposes HParams YAML, profile and projector files, and direct Open3D `.msgpack` assets when available.
@@ -155,6 +155,8 @@ Four FUSE workers serve requests concurrently, with at most one refresh per run 
 
 The mount formats shared scalar values once for JSON and TSV while preserving each format's representation of missing
 and nonfinite values.
+
+The mount formats float32 and float64 tensor JSON directly from the validated numeric bytes.
 
 The separate `tboardfs-rust-dummy` branch contains a synthetic FUSE benchmark with the same paths and a fixed 20 KiB
 payload per file.

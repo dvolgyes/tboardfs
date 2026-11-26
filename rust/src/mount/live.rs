@@ -91,11 +91,11 @@ impl Pending {
         })
     }
 
-    fn take(&self, path: &Path, shards: &[Shard]) -> Option<(LiveIndex, Dir)> {
+    fn take(&self, indexer: &Indexer, path: &Path, shards: &[Shard]) -> Option<(LiveIndex, Dir)> {
         if self.path != path || self.shards != shards {
             return None;
         }
-        self.result.get()?.lock().unwrap().take()
+        self.load(indexer).lock().unwrap().take()
     }
 }
 
@@ -414,7 +414,8 @@ impl State {
             } else if let Some((index, dir)) = indexer
                 .preload
                 .as_ref()
-                .and_then(|preload| (!scanned).then(|| preload.take(&path, &shards)).flatten())
+                .filter(|_| !scanned && live_index.is_none())
+                .and_then(|preload| preload.take(indexer, &path, &shards))
             {
                 live_index = Some(index);
                 Ok(Some(dir))
