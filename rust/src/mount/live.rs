@@ -6,12 +6,43 @@ use std::time::{Duration, Instant};
 
 use fuser::{Errno, INodeNo};
 use rayon::ThreadPool;
+use rayon::prelude::*;
 
 use super::tree::Tree;
 use crate::disk_index::DiskIndex;
 use crate::name;
-use crate::source::{Discovered, Ordinary, Root, Shard};
+use crate::source::{Discovered, Ordinary, Root, Shard, Source};
 use crate::view::{self, Dir, LiveIndex};
+
+const PREFETCH_FILES: usize = 8;
+
+pub(super) fn newest<'a>(shards: impl Iterator<Item = &'a Shard>) -> Vec<Shard> {
+    let mut selected: Vec<&Shard> = Vec::with_capacity(PREFETCH_FILES);
+    let order = |a: &Shard, b: &Shard| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.path.cmp(&b.path))
+    };
+    for shard in shards {
+        if let Some(i) = selected
+            .iter()
+            .position(|seen| seen.identity() == shard.identity())
+        {
+            if order(selected[i], shard).is_le() {
+                continue;
+            }
+            selected.remove(i);
+        }
+        let i = selected.partition_point(|seen| order(seen, shard).is_le());
+        if i < PREFETCH_FILES {
+            if selected.len() == PREFETCH_FILES {
+                selected.pop();
+            }
+            selected.insert(i, shard);
+        }
+    }
+    selected.into_iter().cloned().collect()
+}
 
 pub(crate) struct Refresh {
     pub scan: Option<Duration>,
@@ -50,7 +81,7 @@ impl Drop for Foreground<'_> {
         let mut state = activity.state.lock().unwrap();
         state.foreground -= 1;
         if state.foreground == 0 {
-            activity.idle.notify_one();
+            activity.idle.notify_all();
         }
     }
 }
@@ -110,7 +141,7 @@ impl Indexer {
 
     pub(super) fn stop(&self) {
         self.activity.state.lock().unwrap().stopped = true;
-        self.activity.idle.notify_one();
+        self.activity.idle.notify_all();
     }
 
     fn checkpoint(&self) -> io::Result<()> {
@@ -134,28 +165,63 @@ impl Indexer {
             }
             return;
         };
-        if shards.is_empty() || self.checkpoint().is_err() {
+        let mut jobs = Vec::with_capacity(shards.len());
+        for shard in &shards {
+            if self.checkpoint().is_err() {
+                return;
+            }
+            match self.root.source(shard) {
+                Ok(source) if !matches!(cache.load(&source), Ok(Some(_))) => {
+                    jobs.push((shard, source));
+                }
+                Ok(_) => {}
+                Err(err) => eprintln!("tboardfs-rust: prefetch {}: {err}", shard.path.display()),
+            }
+        }
+        if jobs.is_empty() || self.checkpoint().is_err() {
             return;
         }
-        let pool = match rayon::ThreadPoolBuilder::new().num_threads(1).build() {
+        let build = match cache.begin() {
+            Ok(Some(build)) => build,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!("tboardfs-rust: opening prefetch writers: {err}");
+                return;
+            }
+        };
+        let warm =
+            |(_, source): &(&Shard, Source)| view::warm_shard(source, &build, || self.checkpoint());
+        let report = |shard: &Shard, result: io::Result<()>| {
+            if let Err(err) = result {
+                if err.kind() != io::ErrorKind::Interrupted
+                    || !self.activity.state.lock().unwrap().stopped
+                {
+                    eprintln!("tboardfs-rust: prefetch {}: {err}", shard.path.display());
+                }
+            }
+        };
+        if jobs.len() == 1 {
+            report(jobs[0].0, warm(&jobs[0]));
+            return;
+        }
+        let pool = match rayon::ThreadPoolBuilder::new()
+            .num_threads(jobs.len())
+            .thread_name(|i| format!("tboardfs-warm-{i}"))
+            .build()
+        {
             Ok(pool) => pool,
             Err(err) => {
                 eprintln!("tboardfs-rust: creating prefetch pool: {err}");
                 return;
             }
         };
-        for shard in shards {
-            if self.checkpoint().is_err() {
-                break;
-            }
-            if let Err(err) =
-                view::warm_shard(&self.root, &shard, &pool, cache, || self.checkpoint())
-            {
-                if err.kind() == io::ErrorKind::Interrupted && self.checkpoint().is_err() {
-                    break;
-                }
-                eprintln!("tboardfs-rust: prefetch {}: {err}", shard.path.display());
-            }
+        let results: Vec<_> = pool.install(|| jobs.par_iter().map(warm).collect());
+        for (job, result) in jobs.iter().zip(results) {
+            let result = match result {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => warm(job),
+                result => result,
+            };
+            report(job.0, result);
         }
     }
 }

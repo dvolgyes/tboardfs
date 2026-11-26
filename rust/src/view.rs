@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rayon::ThreadPool;
 
-use crate::disk_index::{DiskIndex, Reader};
+use crate::disk_index::{Build, DiskIndex, Reader};
 use crate::event::{self, Cell, GraphKind, Item, Media, Number, TextKind};
 use crate::graph_proto;
 use crate::histogram::{self, Observation};
@@ -931,42 +931,30 @@ fn write_graphs(dir: &mut Dir, graphs: Graphs, meta: Graphs) -> io::Result<()> {
 }
 
 pub(crate) fn warm_shard(
-    root: &Root,
-    shard: &Shard,
-    pool: &ThreadPool,
-    cache: &DiskIndex,
+    source: &Source,
+    build: &Build<'_>,
     mut checkpoint: impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     checkpoint()?;
-    let source = root.source(shard)?;
-    if matches!(cache.load(&source), Ok(Some(_))) {
-        return Ok(());
-    }
-    let Some(mut writer) = cache.write(&source)? else {
+    let Some(mut writer) = build.write(source)? else {
         return Ok(());
     };
     let mut bytes = Vec::new();
-    let result = record::scan_with_checkpoint(&source.file, 0, source.len, &mut checkpoint, |batch| {
-        batch.decode(
-            pool,
-            |frame| {
-                let event = event::decode(frame.data).ok();
-                Ok((frame, event))
-            },
-            |(frame, event)| {
-                if let Some(event) = event {
+    let result =
+        record::scan_with_checkpoint(&source.file, 0, source.len, &mut checkpoint, |batch| {
+            batch.replay(|frame| {
+                if let Ok(event) = event::decode(frame.data) {
                     event::cache::encode(frame.data, &event, &mut bytes);
                 } else {
                     bytes.clear();
                 }
                 writer.record(frame.offset, frame.data.len(), frame.crc(), &bytes)
-            },
-        )
-    });
+            })
+        });
     match result {
         Ok(()) => {
             checkpoint()?;
-            writer.finish(&source)
+            writer.finish(source)
         }
         Err(err) if record::is_tail(&err) => Ok(()),
         Err(err) => Err(err),

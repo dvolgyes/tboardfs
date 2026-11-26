@@ -8,6 +8,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crc32c::{crc32c, crc32c_append};
 use rustix::fs::{
@@ -158,6 +160,39 @@ impl DiskIndex {
         }))
     }
 
+    pub(crate) fn begin(&self) -> io::Result<Option<Build<'_>>> {
+        if self.max_bytes < OVERHEAD {
+            return Ok(None);
+        }
+        let Some(lock) = self.try_lock()? else {
+            return Ok(None);
+        };
+        Ok(Some(Build {
+            owner: self,
+            budget: Mutex::new(Budget::scan(&lock, self.max_bytes)?),
+            staged: AtomicU64::new(0),
+            _lock: lock,
+        }))
+    }
+
+    fn try_lock(&self) -> io::Result<Option<File>> {
+        let handle = File::from(openat(&self.directory, ".", DIR_FLAGS, Mode::empty())?);
+        match flock(&handle, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Some(handle)),
+            Err(Errno::AGAIN) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+pub(crate) struct Build<'a> {
+    owner: &'a DiskIndex,
+    budget: Mutex<Budget>,
+    staged: AtomicU64,
+    _lock: File,
+}
+
+impl Build<'_> {
     pub(crate) fn write(&self, source: &Source) -> io::Result<Option<Writer<'_>>> {
         self.write_key(source.key(), source.len, source.mtime())
     }
@@ -168,28 +203,34 @@ impl DiskIndex {
         source_len: u64,
         source_mtime: (i64, i64),
     ) -> io::Result<Option<Writer<'_>>> {
-        if self.max_bytes < OVERHEAD {
-            return Ok(None);
-        }
-        let Some(lock) = self.try_lock()? else {
-            return Ok(None);
-        };
-        let budget = Budget::scan(&lock, self.max_bytes)?;
+        let directory = &self.owner.directory;
         let name = entry_name(key);
-        if !budget.fits(OVERHEAD, source_mtime, &name) {
+        if !self
+            .budget
+            .lock()
+            .unwrap()
+            .fits(OVERHEAD, source_mtime, &name)
+        {
             return Ok(None);
         }
         let tmp = format!("{name}.tmp");
-        let _ = entry_handle(&self.directory, &name)?;
-        let file = File::from(openat(
-            &self.directory,
+        let _ = entry_handle(directory, &name)?;
+        self.reserve_staged(OVERHEAD)?;
+        let file = match openat(
+            directory,
             tmp.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_bits_truncate(0o600),
-        )?);
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(err) => {
+                self.release_staged(OVERHEAD);
+                return Err(err.into());
+            }
+        };
         let mut writer = Writer {
-            owner: self,
-            file: BufWriter::with_capacity(64 * 1024, file),
+            build: self,
+            file: Some(BufWriter::with_capacity(64 * 1024, file)),
             key,
             name,
             tmp,
@@ -197,24 +238,40 @@ impl DiskIndex {
             source_mtime,
             next: 0,
             len: OVERHEAD,
-            budget,
             failed: false,
             published: false,
-            _lock: lock,
         };
         writer
             .file
+            .as_mut()
+            .unwrap()
             .write_all(&stream_header(key, source_len, source_mtime))?;
         Ok(Some(writer))
     }
 
-    fn try_lock(&self) -> io::Result<Option<File>> {
-        let handle = File::from(openat(&self.directory, ".", DIR_FLAGS, Mode::empty())?);
-        match flock(&handle, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(handle)),
-            Err(Errno::AGAIN) => Ok(None),
-            Err(err) => Err(err.into()),
+    fn reserve_staged(&self, bytes: u64) -> io::Result<()> {
+        let mut used = self.staged.load(Ordering::Relaxed);
+        loop {
+            if bytes > self.owner.max_bytes - used {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "disk index staging budget full",
+                ));
+            }
+            match self.staged.compare_exchange_weak(
+                used,
+                used + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(current) => used = current,
+            }
         }
+    }
+
+    fn release_staged(&self, bytes: u64) {
+        self.staged.fetch_sub(bytes, Ordering::Relaxed);
     }
 }
 
@@ -273,8 +330,8 @@ impl Reader {
 }
 
 pub(crate) struct Writer<'a> {
-    owner: &'a DiskIndex,
-    file: BufWriter<File>,
+    build: &'a Build<'a>,
+    file: Option<BufWriter<File>>,
     key: [u8; 16],
     name: String,
     tmp: String,
@@ -282,10 +339,8 @@ pub(crate) struct Writer<'a> {
     source_mtime: (i64, i64),
     next: u64,
     len: u64,
-    budget: Budget,
     failed: bool,
     published: bool,
-    _lock: File,
 }
 
 impl Writer<'_> {
@@ -310,17 +365,19 @@ impl Writer<'_> {
             .len
             .checked_add((ENTRY + value.len()) as u64)
             .ok_or_else(|| invalid("disk index size overflow"))?;
-        if len > self.owner.max_bytes {
+        if len > self.build.owner.max_bytes {
             return Err(io::Error::other("shard exceeds disk index budget"));
         }
+        self.build.reserve_staged(len - self.len)?;
+        self.len = len;
         let prefix = entry_prefix(frame_offset, frame_len, source_crc, value.len());
         let mut entry = [0; ENTRY];
         entry[..24].copy_from_slice(&prefix);
         entry[24..].copy_from_slice(&projection_crc(&prefix, value).to_le_bytes());
-        self.file.write_all(&entry)?;
-        self.file.write_all(value)?;
+        let file = self.file.as_mut().unwrap();
+        file.write_all(&entry)?;
+        file.write_all(value)?;
         self.next = next;
-        self.len = len;
         self.failed = false;
         Ok(())
     }
@@ -338,32 +395,52 @@ impl Writer<'_> {
         if self.failed || self.next != self.source_len {
             return Err(invalid("cannot publish incomplete disk index"));
         }
-        self.file.write_all(END)?;
-        self.file.flush()
+        let file = self.file.as_mut().unwrap();
+        file.write_all(END)?;
+        file.flush()
     }
 
     fn publish(mut self) -> io::Result<()> {
-        if !self
-            .budget
-            .reserve(self.len, self.source_mtime, &self.name)?
-        {
+        let directory = &self.build.owner.directory;
+        let mut budget = self.build.budget.lock().unwrap();
+        self.check_temp()?;
+        let _ = entry_handle(directory, &self.name)?;
+        if !budget.evict_for(directory, self.len, self.source_mtime, &self.name)? {
             return Ok(());
         }
-        renameat(
-            &self.owner.directory,
-            self.tmp.as_str(),
-            &self.owner.directory,
-            self.name.as_str(),
-        )?;
+        renameat(directory, self.tmp.as_str(), directory, self.name.as_str())?;
         self.published = true;
+        budget.add(std::mem::take(&mut self.name), self.len, self.source_mtime);
+        Ok(())
+    }
+
+    fn check_temp(&self) -> io::Result<()> {
+        let file = self.file.as_ref().unwrap().get_ref();
+        let directory = &self.build.owner.directory;
+        let Some((_, meta)) = entry_handle(directory, &self.tmp)? else {
+            return Err(invalid("disk index temporary file is missing"));
+        };
+        if identity(&meta) != identity(&file.metadata()?) {
+            return Err(invalid("disk index temporary file changed"));
+        }
         Ok(())
     }
 }
 
 impl Drop for Writer<'_> {
     fn drop(&mut self) {
-        if !self.published {
-            let _ = unlinkat(&self.owner.directory, self.tmp.as_str(), AtFlags::empty());
+        let can_unlink = !self.published && self.check_temp().is_ok();
+        drop(self.file.take().unwrap().into_parts());
+        if self.published
+            || (can_unlink
+                && unlinkat(
+                    &self.build.owner.directory,
+                    self.tmp.as_str(),
+                    AtFlags::empty(),
+                )
+                .is_ok())
+        {
+            self.build.release_staged(self.len);
         }
     }
 }
@@ -374,7 +451,6 @@ struct Entry {
     source_mtime: Option<(i64, i64)>,
 }
 struct Budget {
-    directory: File,
     entries: Vec<Entry>,
     used: u128,
     max: u64,
@@ -396,13 +472,16 @@ impl Budget {
                 continue;
             }
             let name = OsStr::from_bytes(bytes);
-            let Ok(Some((handle, meta))) = entry_handle(directory, name) else {
-                continue;
-            };
+            let entry = entry_handle(directory, name)?;
             if key.len() != bytes.len() {
-                unlinkat(directory, name, AtFlags::empty())?;
+                if entry.is_some() {
+                    unlinkat(directory, name, AtFlags::empty())?;
+                }
                 continue;
             }
+            let Some((handle, meta)) = entry else {
+                continue;
+            };
             used += u128::from(meta.len());
             entries.push(Entry {
                 name: bytes.to_vec(),
@@ -410,12 +489,7 @@ impl Budget {
                 source_mtime: stream_source_mtime(&handle),
             });
         }
-        Ok(Self {
-            directory: directory.try_clone()?,
-            entries,
-            used,
-            max,
-        })
+        Ok(Self { entries, used, max })
     }
 
     fn fits(&self, pending: u64, incoming: (i64, i64), name: &str) -> bool {
@@ -431,11 +505,42 @@ impl Budget {
         protected + u128::from(pending) <= u128::from(self.max)
     }
 
-    fn reserve(&mut self, pending: u64, incoming: (i64, i64), name: &str) -> io::Result<bool> {
+    fn evict_for(
+        &mut self,
+        directory: &File,
+        pending: u64,
+        incoming: (i64, i64),
+        name: &str,
+    ) -> io::Result<bool> {
         if !self.fits(pending, incoming, name) {
             return Ok(false);
         }
         let target = u128::from(self.max - pending);
+        let replaced = self
+            .entries
+            .iter()
+            .find(|entry| entry.name == name.as_bytes())
+            .map_or(0, |entry| u128::from(entry.size));
+        if self.used - replaced <= target {
+            return Ok(true);
+        }
+        self.entries
+            .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.source_mtime));
+        while self.used - replaced > target {
+            let index = self
+                .entries
+                .iter()
+                .rposition(|entry| entry.name != name.as_bytes())
+                .expect("evictable cache entry");
+            let entry = &self.entries[index];
+            unlinkat(directory, OsStr::from_bytes(&entry.name), AtFlags::empty())?;
+            self.used -= u128::from(entry.size);
+            self.entries.remove(index);
+        }
+        Ok(true)
+    }
+
+    fn add(&mut self, name: String, size: u64, source_mtime: (i64, i64)) {
         if let Some(index) = self
             .entries
             .iter()
@@ -443,21 +548,12 @@ impl Budget {
         {
             self.used -= u128::from(self.entries.swap_remove(index).size);
         }
-        if self.used <= target {
-            return Ok(true);
-        }
-        self.entries
-            .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.source_mtime));
-        while self.used > target {
-            let entry = self.entries.pop().expect("evictable cache entry");
-            unlinkat(
-                &self.directory,
-                OsStr::from_bytes(&entry.name),
-                AtFlags::empty(),
-            )?;
-            self.used -= u128::from(entry.size);
-        }
-        Ok(true)
+        self.used += u128::from(size);
+        self.entries.push(Entry {
+            name: name.into_bytes(),
+            size,
+            source_mtime: Some(source_mtime),
+        });
     }
 }
 fn stream_header(key: [u8; 16], source_len: u64, source_mtime: (i64, i64)) -> [u8; HEADER] {
@@ -601,7 +697,8 @@ mod tests {
     }
 
     fn publish(index: &DiskIndex, key: [u8; 16], mtime: (i64, i64), value: &[u8]) {
-        let mut writer = index.write_key(key, 19, mtime).unwrap().unwrap();
+        let build = index.begin().unwrap().unwrap();
+        let mut writer = build.write_key(key, 19, mtime).unwrap().unwrap();
         writer.record(0, 3, 1, value).unwrap();
         writer.flush_complete().unwrap();
         writer.publish().unwrap();
@@ -612,7 +709,8 @@ mod tests {
         let (_temp, index) = fixture(4096);
         let key = [7; 16];
         assert!(index.load_key(key, 19, (0, 0)).unwrap().is_none());
-        let mut writer = index.write_key(key, 19, (0, 0)).unwrap().unwrap();
+        let build = index.begin().unwrap().unwrap();
+        let mut writer = build.write_key(key, 19, (0, 0)).unwrap().unwrap();
         writer.record(0, 3, 0x1234, b"projection").unwrap();
         assert!(index.load_key(key, 19, (0, 0)).unwrap().is_none());
         writer.flush_complete().unwrap();
@@ -663,7 +761,12 @@ mod tests {
     fn dropping_writer_removes_temp_and_bad_order_fails() {
         let (_temp, index) = fixture(4096);
         let key = [10; 16];
-        let writer = index.write_key(key, 19, (0, 0)).unwrap().unwrap();
+        let build = index.begin().unwrap().unwrap();
+        let writer = build.write_key(key, 19, (0, 0)).unwrap().unwrap();
+        assert_eq!(
+            build.write_key(key, 19, (0, 0)).err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
         let temporary = format!("{}.tmp", entry_name(key));
         assert!(
             entry_handle(&index.directory, &temporary)
@@ -676,7 +779,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let mut writer = index.write_key(key, 19, (0, 0)).unwrap().unwrap();
+        let mut writer = build.write_key(key, 19, (0, 0)).unwrap().unwrap();
         assert!(writer.record(1, 3, 1, b"x").is_err());
     }
 
@@ -687,7 +790,8 @@ mod tests {
         publish(&index, old, (1, 0), b"old");
         let newer = [12; 16];
         {
-            let mut writer = index.write_key(newer, 19, (2, 0)).unwrap().unwrap();
+            let build = index.begin().unwrap().unwrap();
+            let mut writer = build.write_key(newer, 19, (2, 0)).unwrap().unwrap();
             assert!(writer.record(0, 3, 1, &[0; 64]).is_err());
         }
         assert!(index.load_key(old, 19, (1, 0)).unwrap().is_some());
@@ -696,8 +800,77 @@ mod tests {
         assert!(index.load_key(newer, 19, (2, 0)).unwrap().is_some());
 
         let too_old = [13; 16];
-        assert!(index.write_key(too_old, 19, (0, 0)).unwrap().is_none());
+        let build = index.begin().unwrap().unwrap();
+        assert!(build.write_key(too_old, 19, (0, 0)).unwrap().is_none());
         assert!(index.load_key(newer, 19, (2, 0)).unwrap().is_some());
+    }
+
+    #[test]
+    fn distinct_writers_stage_concurrently_and_publish_under_one_build() {
+        let (_temp, index) = fixture(4096);
+        let build = index.begin().unwrap().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for byte in [21, 22] {
+                let build = &build;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut writer = build
+                        .write_key([byte; 16], 19, (byte as i64, 0))
+                        .unwrap()
+                        .unwrap();
+                    writer.record(0, 3, u32::from(byte), b"value").unwrap();
+                    barrier.wait();
+                    writer.flush_complete().unwrap();
+                    writer.publish().unwrap();
+                });
+            }
+        });
+        assert!(index.load_key([21; 16], 19, (21, 0)).unwrap().is_some());
+        assert!(index.load_key([22; 16], 19, (22, 0)).unwrap().is_some());
+    }
+
+    #[test]
+    fn staging_cap_refusal_releases_bytes_after_writer_drop() {
+        let (_temp, index) = fixture(OVERHEAD);
+        let build = index.begin().unwrap().unwrap();
+        let first = build.write_key([31; 16], 19, (0, 0)).unwrap().unwrap();
+        assert_eq!(
+            build.write_key([32; 16], 19, (0, 0)).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(first);
+        assert!(build.write_key([32; 16], 19, (0, 0)).unwrap().is_some());
+    }
+
+    #[test]
+    fn staging_growth_refusal_releases_reserved_bytes_after_drop() {
+        let (_temp, index) = fixture(OVERHEAD * 2 + ENTRY as u64);
+        let build = index.begin().unwrap().unwrap();
+        let mut first = build.write_key([41; 16], 19, (0, 0)).unwrap().unwrap();
+        let mut second = build.write_key([42; 16], 19, (0, 0)).unwrap().unwrap();
+        first.record(0, 3, 1, b"").unwrap();
+        assert_eq!(
+            second.record(0, 3, 1, b"x").err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(second);
+        drop(first);
+        let mut retry = build.write_key([42; 16], 19, (0, 0)).unwrap().unwrap();
+        retry.record(0, 3, 1, b"x").unwrap();
+        retry.flush_complete().unwrap();
+        retry.publish().unwrap();
+        let mut reader = index.load_key([42; 16], 19, (0, 0)).unwrap().unwrap();
+        assert_eq!(reader.read(0, 3, 1).unwrap(), Some(b"x".as_slice()));
+    }
+
+    #[test]
+    fn second_lock_descriptor_cannot_begin_a_concurrent_group() {
+        let (_temp, index) = fixture(4096);
+        let first = index.begin().unwrap().unwrap();
+        assert!(index.begin().unwrap().is_none());
+        drop(first);
+        assert!(index.begin().unwrap().is_some());
     }
 
     #[test]

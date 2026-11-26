@@ -57,6 +57,10 @@ impl Shard {
         })
     }
 
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        (self.stamp.dev, self.stamp.ino)
+    }
+
     pub fn can_append(&self, next: &Self) -> bool {
         self.path == next.path
             && self.stamp.dev == next.stamp.dev

@@ -414,12 +414,7 @@ pub(crate) fn mount(
     let runs = root.discover(Path::new(""), passthrough)?;
     let mut queue = Vec::new();
     let preload = if disk_index.is_some() {
-        queue.extend(runs.values().flat_map(|run| run.events.iter().cloned()));
-        queue.sort_unstable_by(|a, b| {
-            b.modified
-                .cmp(&a.modified)
-                .then_with(|| a.path.cmp(&b.path))
-        });
+        queue = live::newest(runs.values().flat_map(|run| &run.events));
         None
     } else {
         runs.iter()
@@ -462,13 +457,23 @@ pub(crate) fn mount(
     ];
     let session = fuser::Session::new(fs, mountpoint, &options)?;
     indexer.root.mounted(mountpoint)?;
-    if indexer.preload.is_some() || !queue.is_empty() {
+    let prefetch = if indexer.preload.is_some() || !queue.is_empty() {
         let worker = indexer.clone();
-        std::thread::Builder::new()
-            .name("tboardfs-prefetch".into())
-            .spawn(move || worker.prefetch(queue))?;
-    }
+        Some(
+            std::thread::Builder::new()
+                .name("tboardfs-prefetch".into())
+                .spawn(move || worker.prefetch(queue))?,
+        )
+    } else {
+        None
+    };
     let result = session.run();
     indexer.stop();
+    if let Some(worker) = prefetch.filter(|_| indexer.disk_index.is_some()) {
+        let joined = worker
+            .join()
+            .map_err(|_| io::Error::other("prefetch thread panicked"));
+        return result.and(joined);
+    }
     result
 }

@@ -144,12 +144,14 @@ This reduces lookup requests during recursive reads but can slow listings that o
 
 Four FUSE workers serve requests concurrently, with at most one refresh per run and no tree lock during file reads.
 
-- `--disk-index` starts one background index sweep in descending logfile modification time, with foreground work taking
-  priority between batches.
+- `--disk-index` selects up to eight distinct event files at startup, starting with the newest by modification time.
+- Missing indexes build in parallel with one worker per file, and foreground work takes priority between batches.
+- The mount still parses older files on access.
 - The Rust cache at `$XDG_CACHE_HOME/tboardfs-rust/index-v1` or `~/.cache/tboardfs-rust/index-v1` is private to the user
   and separate from the Python cache.
-- `--disk-index-size-mb N` sets the published index budget, 2048 MiB by default, with additional temporary space for one
-  pending index.
+- `--disk-index-size-mb N` sets the published index budget, 2048 MiB by default.
+- Pending indexes share a separate temporary budget of the same size.
+- Tasks that exceed the shared temporary budget retry one at a time.
 - The mount reuses cached event projections for unchanged logs, still verifies source frames, and parses records that
   are not represented in the cache.
 
