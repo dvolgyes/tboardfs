@@ -77,7 +77,7 @@ impl<'a> Inventory<'a> {
             };
             let group = self.groups.entry((kind, tag, namespace)).or_default();
             group.file_count += 1;
-            if let Some(format) = leaf_format(kind, name) {
+            if let Some(format) = leaf_format(name) {
                 group.formats.insert(format);
                 if scalar_tag.is_some() {
                     group.paths.insert(format, file_path(path, name));
@@ -105,20 +105,8 @@ fn file_path(path: &[&str], name: &str) -> String {
     full
 }
 
-fn leaf_format<'a>(kind: &str, name: &'a str) -> Option<&'a str> {
-    let (_, extension) = name.rsplit_once('.')?;
-    if kind == "graphs" {
-        if name
-            .split_once('.')
-            .is_some_and(|(_, suffix)| suffix.starts_with("conceptual"))
-        {
-            return Some("json");
-        }
-        if extension == "pbtxt" {
-            return Some("pb");
-        }
-    }
-    Some(extension)
+fn leaf_format(name: &str) -> Option<&str> {
+    name.rsplit_once('.').map(|(_, extension)| extension)
 }
 
 struct CoverageRow {
@@ -401,4 +389,21 @@ pub(super) fn collect(
         &json!({"version": 1, "tags": tags, "files": inventory.files, "reports": reports}),
     )?;
     Ok(Reports { catalog, epochs })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::leaf_format;
+
+    #[test]
+    fn graph_formats_are_file_extensions() {
+        for (name, format) in [
+            ("000007.conceptual.pb", "pb"),
+            ("000007.json", "json"),
+            ("000000.run_metadata.pb", "pb"),
+            ("000000.run_metadata.pbtxt", "pbtxt"),
+        ] {
+            assert_eq!(leaf_format(name), Some(format), "{name}");
+        }
+    }
 }
