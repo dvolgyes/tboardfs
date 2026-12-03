@@ -3,7 +3,6 @@
 from bisect import bisect_right
 from collections.abc import Iterator, Sequence
 from operator import index as to_index
-from types import NotImplementedType
 from typing import ClassVar, Self, overload
 
 from tboardfs.model.binary_entry import BinaryEntry
@@ -103,7 +102,7 @@ class PackedBinaries(Sequence[BinaryEntry]):
         chunk = self._chunks[chunk_index]
         return chunk[position] if isinstance(chunk, list) else chunk.entry_at(position)
 
-    def __eq__(self, other: object) -> bool | NotImplementedType:
+    def __eq__(self, other: object) -> bool:
         if other is self:
             return True
         if not isinstance(other, (list, PackedBinaries)):

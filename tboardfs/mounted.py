@@ -230,24 +230,24 @@ class MountedTensorBoardFS(TensorBoardFS, Operations):  # type: ignore[misc]
             self._warm_stop.set()
         self._state.index.priority.stop()
 
-    def open(self, path: str, info: _FileInfo) -> int:  # type: ignore[override]
+    def open(self, path: str, info: _FileInfo) -> int:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         """Open a virtual file with direct I/O."""
         with self._state.index.priority.foreground():
             info.fh = super().open(path, info.flags)
         info.direct_io = 1
         return 0
 
-    def release(self, path: str, info: _FileInfo) -> int:  # type: ignore[override]
+    def release(self, path: str, info: _FileInfo) -> int:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         """Free the bytes kept for the handle in the file info."""
         return super().release(path, info.fh)
 
-    def getattr(  # type: ignore[override]
+    def getattr(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         self, path: str, *file_handles: _FileInfo | None
     ) -> dict[str, Any]:
         """Return stat data for a path or for the handle in the file info."""
         return super().getattr(path, *self._handles(file_handles))
 
-    def readdir(  # type: ignore[override]
+    def readdir(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         self, path: str, *file_handles: object
     ) -> Iterator[tuple[str, int, int]]:
         """Return type hints with offset zero so libfuse paginates the listing."""
@@ -266,7 +266,7 @@ class MountedTensorBoardFS(TensorBoardFS, Operations):  # type: ignore[misc]
             mode = S_IFDIR if LeafSpec.kind_of(entries[name]) == "dir" else S_IFREG
             yield name, mode, 0
 
-    def read(  # type: ignore[override]
+    def read(  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         self, path: str, size: int, offset: int, *file_handles: _FileInfo | None
     ) -> bytes:
         """Read a byte range through the handle in the file info."""

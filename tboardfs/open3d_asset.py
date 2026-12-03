@@ -3,7 +3,7 @@
 import errno
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -55,7 +55,7 @@ class Open3DAsset:
 
     @staticmethod
     @contextmanager
-    def _directory(run_dir: Path) -> Iterator[int]:
+    def _directory(run_dir: Path) -> Generator[int]:
         with ExitStack() as stack:
             fd = os.open(run_dir, os.O_DIRECTORY)
             stack.callback(os.close, fd)

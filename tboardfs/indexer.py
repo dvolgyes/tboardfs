@@ -416,7 +416,7 @@ class _EventIndexer:
                 else _EventIndexer._index_converted_values
             )
             binary_start = len(cache.binaries)
-            epoch = index_values(cache, record, state, values, timing, spans, strict)
+            epoch = index_values(cache, record, state, values, timing, spans, strict)  # ty: ignore[invalid-argument-type]
             if len(cache.binaries) - binary_start > 1 and len(values) > 1:
                 _EventIndexer._deduplicate_binaries(cache, binary_start)
         state.first_time, state.epoch = first_time, epoch
@@ -437,7 +437,7 @@ class _EventIndexer:
         writer = state.media.writer if spans is None else None
         count = len(values)
         for ordinal, (tag, data) in enumerate(values):
-            if isinstance(data, float):
+            if isinstance(data, int | float):
                 epoch = _EventIndexer.add_scalar(
                     state, tag, data, _FLOAT32, epoch, timing
                 )

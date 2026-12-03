@@ -2,7 +2,7 @@
 
 import math
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -10,7 +10,7 @@ from importlib import import_module
 from pathlib import Path
 from stat import S_ISREG
 from threading import Condition, Event
-from typing import Any, TypedDict
+from typing import Any, TypedDict, cast
 
 from loguru import logger
 
@@ -82,7 +82,7 @@ class _ParsePriority:
         self._stopping = False
 
     @contextmanager
-    def foreground(self) -> Iterator[None]:
+    def foreground(self) -> Generator[None]:
         """Give foreground parsing and reads priority over speculative work."""
         with self._condition:
             self._foreground += 1
@@ -373,7 +373,7 @@ class _RunData:
                 if not checkpoint():
                     raise InterruptedError("speculative metadata scan stopped")
                 try:
-                    message = _ProtoParser.event(record.payload)
+                    message = cast(Any, _ProtoParser.event(record.payload))
                     kind = message.WhichOneof("what")
                     if kind == "summary":
                         for value in message.summary.value:

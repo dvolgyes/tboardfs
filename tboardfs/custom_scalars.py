@@ -19,7 +19,7 @@ def custom_scalar_layout_json(entries: list[JsonEntry]) -> dict[str, Any]:
                 layout = _ProtoParser.custom_scalar_layout(blob)
             except DecodeError:
                 continue
-            return cast(
+            return cast(  # ty: ignore[redundant-cast]
                 dict[str, Any],
                 MessageToDict(layout, preserving_proto_field_name=True),
             )

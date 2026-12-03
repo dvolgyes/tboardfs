@@ -23,9 +23,13 @@ class MountBinding(mfusepy.FUSE):  # type: ignore[misc]
         **kwargs: object,
     ) -> None:
         self._stat_cache = lru_cache(maxsize=256)(self._encode_stat)
-        super().__init__(operations, mountpoint, *args, **kwargs)
+        super().__init__(operations, mountpoint, *args, **kwargs)  # ty: ignore[invalid-argument-type]
 
-    def _init(self, conn: object, config: object) -> None:
+    def _init(
+        self,
+        conn: mfusepy.FuseConnInfoPointer,
+        config: mfusepy.FuseConfigPointer | None,
+    ) -> None:
         super()._init(conn, config)
         self.operations._start_index_warmup()
 

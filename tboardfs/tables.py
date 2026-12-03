@@ -62,7 +62,7 @@ class _TableExport:
             return _TableExport.json(series)
         if fmt == "npz":
             handle = BytesIO()
-            np.savez(handle, **series)
+            np.savez(handle, allow_pickle=True, **series)
             return handle.getvalue()
 
         separators = {"tsv": "\t", "csv": ","}

@@ -38,7 +38,7 @@ def _guard_plan(
 class _OpenHow(ctypes.Structure):
     """Linux openat2 arguments from <linux/openat2.h>."""
 
-    _fields_: ClassVar[list[tuple[str, type]]] = [
+    _fields_: ClassVar[list[tuple[str, type]]] = [  # ty: ignore[incompatible-attribute-override]
         ("flags", ctypes.c_uint64),
         ("mode", ctypes.c_uint64),
         ("resolve", ctypes.c_uint64),

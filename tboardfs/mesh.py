@@ -128,7 +128,7 @@ class _MeshFiles:
         if ply is not None:
             nodes.append((f"{step}.ply", LeafSpec("bytes", group.mtime, "data", ply)))
         handle = BytesIO()
-        np.savez(handle, **mesh)
+        np.savez(handle, allow_pickle=True, **mesh)
         nodes.append(
             (f"{step}.npz", LeafSpec("bytes", group.mtime, "data", handle.getvalue()))
         )

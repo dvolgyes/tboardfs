@@ -151,7 +151,7 @@ class IndexPolicy:
             ),
         )
         encoded = json.dumps(signatures, separators=(",", ":")).encode("ascii")
-        return cast(str, xxhash.xxh3_128_hexdigest(encoded))
+        return cast(str, xxhash.xxh3_128_hexdigest(encoded))  # ty: ignore[redundant-cast]
 
     @staticmethod
     def _decoder_revision() -> tuple[object, ...]:

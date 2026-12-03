@@ -18,12 +18,12 @@ class BinaryEntry(_IndexedBlobEntry):
     :ivar suffix: file-name suffix after the step, for one of several items
     """
 
-    source_path: Path
-    tag: str
-    kind: str
-    step: int | float
-    wall_time: float
-    extension: str
-    value_ordinal: int
+    source_path: Path  # ty: ignore[invalid-dataclass-field-order]
+    tag: str  # ty: ignore[invalid-dataclass-field-order]
+    kind: str  # ty: ignore[invalid-dataclass-field-order]
+    step: int | float  # ty: ignore[invalid-dataclass-field-order]
+    wall_time: float  # ty: ignore[invalid-dataclass-field-order]
+    extension: str  # ty: ignore[invalid-dataclass-field-order]
+    value_ordinal: int  # ty: ignore[invalid-dataclass-field-order]
     part: int | None = None
     suffix: str = ""

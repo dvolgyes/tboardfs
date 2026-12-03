@@ -122,7 +122,7 @@ class _HparamsRecords:
         _HparamsRecords.spell_non_finite(data)
         out: dict[str, Any] = {}
         if data.HasField("experiment"):
-            out["experiment"] = cast(
+            out["experiment"] = cast(  # ty: ignore[redundant-cast]
                 dict[str, Any],
                 MessageToDict(
                     data.experiment,
@@ -154,7 +154,7 @@ class _HparamsRecords:
                 "hparams": hparams,
             }
         if data.HasField("session_end_info"):
-            out["session_end"] = cast(
+            out["session_end"] = cast(  # ty: ignore[redundant-cast]
                 dict[str, Any],
                 MessageToDict(
                     data.session_end_info,

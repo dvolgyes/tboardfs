@@ -52,7 +52,7 @@ class _Layout:
 def _stock_npz(columns: dict[str, np.ndarray]) -> bytes:
     """Serialize a layout template or a probe with the standard writer."""
     with BytesIO() as buffer:
-        np.savez(buffer, **columns)
+        np.savez(buffer, allow_pickle=True, **columns)
         return buffer.getvalue()
 
 

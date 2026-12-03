@@ -12,5 +12,5 @@ class GraphEntry(_IndexedBlobEntry):
     :ivar wall_time: event wall time
     """
 
-    source_path: Path
-    wall_time: float
+    source_path: Path  # ty: ignore[invalid-dataclass-field-order]
+    wall_time: float  # ty: ignore[invalid-dataclass-field-order]

@@ -10,7 +10,7 @@ from math import inf
 from pathlib import Path
 from threading import RLock
 from time import monotonic as _source_clock
-from typing import Any, Unpack
+from typing import Any, Unpack, cast
 
 from loguru import logger
 
@@ -114,7 +114,7 @@ class TensorBoardFS:
         self.log_to_screen = log_to_screen
         self.owner = owner
         self._renders = RenderCache(cache_size_mb * 1024 * 1024)
-        index_options: MountIndexKeywords = options
+        index_options = cast(MountIndexKeywords, options)
         index = _IndexOptions.create(
             self.source, mountpoint, _PARALLEL_MIN_BYTES, **index_options
         )

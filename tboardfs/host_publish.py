@@ -3,7 +3,7 @@
 import os
 import secrets
 import stat
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -16,7 +16,7 @@ _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 @contextmanager
-def _descend(fd: int, parts: tuple[str, ...]) -> Iterator[int]:
+def _descend(fd: int, parts: tuple[str, ...]) -> Generator[int]:
     current = fd
     try:
         for name in parts:
@@ -59,7 +59,7 @@ class OutputPublisher:
 
     @staticmethod
     @contextmanager
-    def directory(path: Path) -> Iterator[int]:
+    def directory(path: Path) -> Generator[int]:
         """Pin the selected directory without following links."""
         root = path.anchor or "."
         parts = path.parts[1:] if path.anchor else path.parts

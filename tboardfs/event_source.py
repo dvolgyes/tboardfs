@@ -1,7 +1,7 @@
 """Access regular event files without traversing the local FUSE mount."""
 
 import os
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from errno import EINVAL, ELOOP, ENOENT, ENOTDIR, ESTALE
 from functools import partial
@@ -59,7 +59,7 @@ class EventSource:
         *,
         mountpoint: Path | None,
         storage: Path | None = None,
-    ) -> Iterator[Callable[[Path], os.stat_result]]:
+    ) -> Generator[Callable[[Path], os.stat_result]]:
         """Check regular siblings through one guarded parent for this operation."""
         if mountpoint is None and storage is None:
             yield cls.stat
@@ -150,7 +150,7 @@ class EventSource:
     @contextmanager
     def _target(
         path: Path, blocked: tuple[str, ...], *, directory: bool = False
-    ) -> Iterator[tuple[str, int, str, os.stat_result | None]]:
+    ) -> Generator[tuple[str, int, str, os.stat_result | None]]:
         root = "/"
         pending = list(reversed(path.absolute().parts[1:]))
         flags = (

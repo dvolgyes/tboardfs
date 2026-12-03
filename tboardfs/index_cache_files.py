@@ -4,7 +4,7 @@ import os
 import re
 import stat
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -38,7 +38,7 @@ class IndexCacheFiles:
 
     @classmethod
     @contextmanager
-    def directory(cls, path: Path, *, create: bool) -> Iterator[int]:
+    def directory(cls, path: Path, *, create: bool) -> Generator[int]:
         """Pin each component so operations cannot be redirected through symlinks."""
         if ".." in path.parts:
             raise PermissionError("parent traversal is not allowed in the cache path")
@@ -58,7 +58,7 @@ class IndexCacheFiles:
     @contextmanager
     def open_file(
         cls, directory: int, name: str
-    ) -> Iterator[tuple[int, os.stat_result]]:
+    ) -> Generator[tuple[int, os.stat_result]]:
         """Open only a regular, private, singly linked file."""
         if not cls._private_file(
             os.stat(name, dir_fd=directory, follow_symlinks=False)
