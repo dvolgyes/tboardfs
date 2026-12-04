@@ -12,6 +12,7 @@ import pytest
 from test_incremental_parse import _files, _frame
 
 from tboardfs import TensorBoardFS
+from tboardfs.float_text import shortest
 from tboardfs.proto import compat_pb2
 from tboardfs.tables import _TableExport
 
@@ -131,10 +132,10 @@ def _finite(dtype: str, shape: tuple[int, ...]) -> np.ndarray:
 def test_document_arrays_are_written_as_their_lists(
     dtype: str, shape: tuple[int, ...]
 ) -> None:
-    """A finite array is written as the list of its values, in any layout."""
+    """A finite array is written as the shortest digits of its type, in any layout."""
     values = _finite(dtype, shape)
     expected = orjson.dumps(
-        {"values": values.tolist(), "column": values.T.tolist()},
+        {"values": shortest(values).tolist(), "column": shortest(values.T).tolist()},
         option=orjson.OPT_INDENT_2 | orjson.OPT_APPEND_NEWLINE,
     )
 

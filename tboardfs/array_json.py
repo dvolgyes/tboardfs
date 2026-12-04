@@ -3,7 +3,9 @@ from typing import Any
 import numpy as np
 
 
-def array_to_json(data: np.ndarray, *, dtype: np.dtype | None = None) -> dict[str, Any]:
+def array_to_json(
+    data: np.ndarray, *, dtype: np.dtype | str | None = None
+) -> dict[str, Any]:
     """Return an array description for json_document.
 
     Numbers stay one array, which json_document converts when the file is

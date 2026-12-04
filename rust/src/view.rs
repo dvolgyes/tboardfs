@@ -1605,7 +1605,7 @@ mod tests {
                 pool: rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
                 options: Options {
                     raw: false,
-                    scalars: vec![Format::Tsv],
+                    scalars: vec![Format::Tsv, Format::Json],
                     step_digits: 6,
                     histograms: Vec::new(),
                     pr_curve_npy: false,
@@ -2008,5 +2008,296 @@ mod tests {
         assert!(has(&dir, "before"));
         assert!(!has(&dir, "after"));
         assert!(warning(&dir).is_none());
+    }
+
+    const DT_BFLOAT16: u8 = 14;
+    const DT_HALF: u8 = 19;
+    const F16: [u16; 6] = [0xfbff, 0xae66, 0x0001, 0x0400, 0x3555, 0x7bff];
+    const BF16: [u16; 6] = [0xff7f, 0xbdcd, 0x0001, 0x0080, 0x3eab, 0x7f7f];
+    const F16_CRC: u32 = 3_817_714_550;
+    const BF16_CRC: u32 = 2_898_605_520;
+    const F32_CRC: u32 = 3_297_787_205;
+
+    fn le<T: Copy, const N: usize>(values: &[T], bytes: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+        values.iter().flat_map(|&value| bytes(value)).collect()
+    }
+
+    fn text(dir: &Dir, path: &str) -> String {
+        let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut dir = dir;
+        for parent in parents.split('/').filter(|part| !part.is_empty()) {
+            let Some(Entry::Dir(child)) = dir.0.get(parent) else {
+                panic!("{path} has no directory {parent}");
+            };
+            dir = child;
+        }
+        match dir.0.get(name) {
+            Some(Entry::File(Leaf {
+                content: Content::Bytes(bytes),
+                ..
+            })) => String::from_utf8(bytes.to_vec()).unwrap(),
+            _ => panic!("{path} is not a byte file"),
+        }
+    }
+
+    fn content(plugin: &str, dtype: u8, dims: &[usize], data: &[u8]) -> Dir {
+        served(&value(plugin, &tensor(dtype, dims, &field(0x22, data))))
+    }
+
+    fn values_text(document: &str) -> String {
+        let (_, values) = document.split_once("\"values\":").unwrap();
+        values
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '[' | ']'))
+            .collect::<String>()
+            .trim_end_matches('}')
+            .to_owned()
+    }
+
+    fn numbers(text: &str) -> Vec<&str> {
+        text.split(|c: char| c.is_whitespace() || ",:{}[]".contains(c))
+            .filter(|token| token.starts_with(|c: char| c == '-' || c.is_ascii_digit()))
+            .filter(|token| token.parse::<f64>().is_ok())
+            .collect()
+    }
+
+    #[test]
+    fn json_names_every_type_and_has_its_digits() {
+        let f32s = [
+            -3.402_823_5e38_f32,
+            -0.1,
+            1e-45,
+            1.175_494_4e-38,
+            1.0 / 3.0,
+            3.402_823_5e38,
+        ];
+        let f64s = [f64::MIN, -0.1, 5e-324, f64::MIN_POSITIVE, 1.0 / 3.0, 1e308];
+        let i32s = le(&[i32::MIN, i32::MAX], i32::to_le_bytes);
+        let i16s = le(&[i16::MIN, i16::MAX], i16::to_le_bytes);
+        let i8s = le(&[i8::MIN, i8::MAX], i8::to_le_bytes);
+        let u16s = le(&[0, u16::MAX], u16::to_le_bytes);
+        let cases: [(u8, &str, Vec<u8>, &[&str]); 20] = [
+            (
+                1,
+                "float32",
+                le(&f32s, f32::to_le_bytes),
+                &[
+                    "-3.4028235e+38",
+                    "-0.1",
+                    "1e-45",
+                    "1.1754944e-38",
+                    "0.33333334",
+                ],
+            ),
+            (
+                2,
+                "float64",
+                le(&f64s, f64::to_le_bytes),
+                &["-1.7976931348623157e+308", "-0.1", "5e-324"],
+            ),
+            (3, "int32", i32s.clone(), &["-2147483648", "2147483647"]),
+            (4, "uint8", vec![0, 255], &["0", "255"]),
+            (5, "int16", i16s.clone(), &["-32768", "32767"]),
+            (6, "int8", i8s.clone(), &["-128", "127"]),
+            (
+                8,
+                "complex64",
+                le(&[0.1_f32, -0.1], f32::to_le_bytes),
+                &["0.1", "-0.1"],
+            ),
+            (
+                9,
+                "int64",
+                le(&[i64::MIN, i64::MAX], i64::to_le_bytes),
+                &["-9223372036854775808", "9223372036854775807"],
+            ),
+            (10, "bool", vec![0, 1], &["false", "true"]),
+            (11, "int8", i8s, &["-128", "127"]),
+            (12, "uint8", vec![0, 255], &["0", "255"]),
+            (13, "int32", i32s, &["-2147483648", "2147483647"]),
+            (
+                DT_BFLOAT16,
+                "bfloat16",
+                le(&BF16, u16::to_le_bytes),
+                &[
+                    "-3.39e+38",
+                    "-0.1",
+                    "9e-41",
+                    "1.18e-38",
+                    "0.334",
+                    "3.39e+38",
+                ],
+            ),
+            (15, "int16", i16s, &["-32768", "32767"]),
+            (16, "uint16", u16s.clone(), &["0", "65535"]),
+            (17, "uint16", u16s, &["0", "65535"]),
+            (
+                18,
+                "complex128",
+                le(&[0.1_f64, -0.1], f64::to_le_bytes),
+                &["0.1", "-0.1"],
+            ),
+            (
+                DT_HALF,
+                "float16",
+                le(&F16, u16::to_le_bytes),
+                &[
+                    "-65500.0",
+                    "-0.1",
+                    "6e-8",
+                    "0.00006104",
+                    "0.3333",
+                    "65500.0",
+                ],
+            ),
+            (
+                22,
+                "uint32",
+                le(&[0, u32::MAX], u32::to_le_bytes),
+                &["0", "4294967295"],
+            ),
+            (
+                23,
+                "uint64",
+                le(&[0, u64::MAX], u64::to_le_bytes),
+                &["0", "18446744073709551615"],
+            ),
+        ];
+        for (dtype, label, data, expected) in cases {
+            let width = match dtype {
+                4 | 6 | 10 | 11 | 12 => 1,
+                5 | 15 | 16 | 17 | DT_BFLOAT16 | DT_HALF => 2,
+                1 | 3 | 13 | 22 => 4,
+                18 => 16,
+                _ => 8,
+            };
+            let count = data.len() / width;
+            let dir = content("tensors", dtype, &[count], &data);
+            let document = text(&dir, "tensors/many/000001.json");
+            assert!(
+                document.contains(&format!("\"dtype\":\"{label}\"")),
+                "{document}"
+            );
+            let values = values_text(&document);
+            let tokens: Vec<&str> = values.split(',').collect();
+            assert_eq!(&tokens[..expected.len()], expected, "dtype {dtype}");
+        }
+    }
+
+    #[test]
+    fn half_val_matches_tensor_content() {
+        for (dtype, bits) in [(DT_HALF, F16), (DT_BFLOAT16, BF16)] {
+            let from_content = content("tensors", dtype, &[6], &le(&bits, u16::to_le_bytes));
+            let mut packed = Vec::new();
+            for bit in bits {
+                varint(usize::from(bit), &mut packed);
+            }
+            let from_half = served(&value(
+                "tensors",
+                &tensor(dtype, &[6], &field(0x6a, &packed)),
+            ));
+            assert_eq!(
+                text(&from_half, "tensors/many/000001.json"),
+                text(&from_content, "tensors/many/000001.json")
+            );
+        }
+    }
+
+    #[test]
+    fn special_floats_are_spelled_out() {
+        let specials = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let cases = [
+            (1, le(&specials.map(|n| n as f32), f32::to_le_bytes)),
+            (2, le(&specials, f64::to_le_bytes)),
+            (DT_HALF, le(&[0x7e00_u16, 0x7c00, 0xfc00], u16::to_le_bytes)),
+            (
+                DT_BFLOAT16,
+                le(&[0x7fc0_u16, 0x7f80, 0xff80], u16::to_le_bytes),
+            ),
+        ];
+        for (dtype, data) in cases {
+            let dir = content("tensors", dtype, &[3], &data);
+            let document = text(&dir, "tensors/many/000001.json");
+            assert_eq!(values_text(&document), "\"NaN\",\"Infinity\",\"-Infinity\"");
+        }
+    }
+
+    #[test]
+    fn every_pattern_has_the_same_json_in_both_backends() {
+        let patterns: Vec<u32> = (0..1 << 16).collect();
+        let halves: Vec<u16> = patterns.iter().map(|&n| n as u16).collect();
+        let singles: Vec<u32> = patterns.iter().map(|&n| n * 65_537).collect();
+        let cases = [
+            (DT_HALF, le(&halves, u16::to_le_bytes), F16_CRC),
+            (DT_BFLOAT16, le(&halves, u16::to_le_bytes), BF16_CRC),
+            (1, le(&singles, u32::to_le_bytes), F32_CRC),
+        ];
+        for (dtype, data, crc) in cases {
+            let dir = content("tensors", dtype, &[1 << 16], &data);
+            let document = text(&dir, "tensors/many/000001.json");
+            assert_eq!(
+                crc32c::crc32c(values_text(&document).as_bytes()),
+                crc,
+                "dtype {dtype}"
+            );
+        }
+    }
+
+    fn scalar_text(dtype: Option<u8>, data: &[u8], format: &str) -> String {
+        let dir = match dtype {
+            None => served(&field(
+                0x0a,
+                &[field(0x0a, b"many"), vec![0x15], data.to_vec()].concat(),
+            )),
+            Some(dtype) => content("scalars", dtype, &[], data),
+        };
+        text(&dir, &format!("scalars/many.{format}"))
+    }
+
+    #[test]
+    fn a_scalar_has_the_digits_of_its_type() {
+        let cases = [
+            (None, 0.1_f32.to_le_bytes().to_vec()),
+            (Some(1), 0.1_f32.to_le_bytes().to_vec()),
+            (Some(2), 0.1_f64.to_le_bytes().to_vec()),
+            (Some(DT_HALF), 0x2e66_u16.to_le_bytes().to_vec()),
+        ];
+        for (dtype, data) in cases {
+            for format in ["tsv", "json"] {
+                let text = scalar_text(dtype, &data, format);
+                assert_eq!(
+                    numbers(&text).last(),
+                    Some(&"0.1"),
+                    "{dtype:?} {format}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "bfloat16 scalars")]
+    fn a_bfloat16_scalar_has_float32_digits() {
+        let text = scalar_text(Some(DT_BFLOAT16), &0x3dcd_u16.to_le_bytes(), "json");
+        assert_eq!(numbers(&text).last(), Some(&"0.1"), "bfloat16 scalars");
+    }
+
+    #[test]
+    fn a_pr_curve_has_the_digits_of_its_type() {
+        let cases = [
+            (1, le(&[0.1_f32; 6], f32::to_le_bytes)),
+            (DT_HALF, le(&[0x2e66_u16; 6], u16::to_le_bytes)),
+            (DT_BFLOAT16, le(&[0x3dcd_u16; 6], u16::to_le_bytes)),
+        ];
+        for (dtype, data) in cases {
+            let dir = content("pr_curves", dtype, &[6, 1], &data);
+            for format in ["tsv", "json"] {
+                let text = text(&dir, &format!("pr_curves/many/000001.{format}"));
+                let (_, body) = text.split_once('\n').unwrap();
+                let mut found = numbers(body);
+                found.retain(|&n| n != "0.0" && n != "1.0");
+                found.dedup();
+                assert_eq!(found, ["0.1"], "dtype {dtype} {format}: {text}");
+            }
+        }
     }
 }

@@ -16,7 +16,7 @@ const NAMES: [&str; 7] = [
 ];
 
 pub(crate) fn render(array: &Array<'_>) -> io::Result<[(Format, Vec<u8>); 2]> {
-    render_array(array.shape(), array.len(), |i| array.cell(i))
+    render_array(array.shape(), array.len(), |i| array.text_cell(i))
 }
 
 pub(crate) fn render_strings(array: &Strings<'_>) -> io::Result<[(Format, Vec<u8>); 2]> {

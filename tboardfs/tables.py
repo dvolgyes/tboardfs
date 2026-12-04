@@ -11,6 +11,7 @@ import numpy as np
 import orjson
 
 from tboardfs.decode import _Decode
+from tboardfs.float_text import shortest
 from tboardfs.histogram_compress import NORMAL_HISTOGRAM_BPS, compress_histogram
 from tboardfs.model import EventFileCache
 
@@ -143,12 +144,12 @@ class _TableExport:
     def json_cells(values: np.ndarray) -> list[str]:
         """Return the JSON text of each number in a column, as json_column gives it.
 
-        A float is widened to float64, so its digits are those of the list.
-        NaN, a missing value, stays null; an infinity becomes its text.
+        A float has the shortest digits of its own type. NaN, a missing value,
+        stays null; an infinity becomes its text.
         """
         if values.dtype.kind != "f":
             return _TableExport.orjson_cells(values)
-        cells = _TableExport.orjson_cells(values.astype(np.float64, copy=False))
+        cells = _TableExport.orjson_cells(shortest(values))
         for index in np.flatnonzero(np.isinf(values)).tolist():
             cells[index] = '"Infinity"' if values[index] > 0 else '"-Infinity"'
         return cells
@@ -171,7 +172,7 @@ class _TableExport:
         """Return the JSON cells of one column; real numbers convert at once."""
         if values.ndim != 1 or values.dtype.kind not in "biuf":
             return [_TableExport.json_safe(value) for value in values]
-        cells: list[object] = values.tolist()
+        cells: list[object] = shortest(values).tolist()
         if values.dtype.kind == "f":
             for index in np.flatnonzero(~np.isfinite(values)):
                 cells[index] = _TableExport.json_safe(cells[index])
@@ -205,10 +206,11 @@ class _TableExport:
 
     @staticmethod
     def json_array(values: np.ndarray) -> np.ndarray | None:
-        """Return an array that orjson writes as values.tolist(), or None.
+        """Return an array that orjson writes as the list of its values, or None.
 
         orjson writes an array much faster than the list of its values. A
-        float is widened to float64, so its digits are those of the list. An
+        narrow float becomes the float64 values of its shortest digits, as
+        orjson spells float32 numbers in another style than float64. An
         array with NaN or an infinity gives None, as it needs their spelling.
         """
         if values.ndim == 0 or values.dtype not in _JSON_NUMBERS:
@@ -216,7 +218,7 @@ class _TableExport:
         if values.dtype.kind == "f" and values.size:
             if not np.isfinite(values).all():
                 return None
-            values = values.astype(np.float64, copy=False)
+            values = shortest(values)
         return np.ascontiguousarray(values)
 
     @staticmethod
@@ -233,9 +235,9 @@ class _TableExport:
             array = _TableExport.json_array(value)
             if array is not None:
                 return array
-            value = value.tolist()
+            value = shortest(value).tolist()
         elif isinstance(value, np.generic):
-            value = value.item()
+            value = shortest(np.asarray(value)).item()
         if isinstance(value, complex):
             value = [value.real, value.imag]
         if isinstance(value, float) and not math.isfinite(value):

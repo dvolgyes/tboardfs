@@ -5,9 +5,11 @@ from typing import Any, ClassVar
 
 import numpy as np
 
+from tboardfs.array_json import array_to_json
 from tboardfs.constants import DT_STRING, MAX_REPEATED_TENSOR_BYTES
 from tboardfs.decode import _Decode
 from tboardfs.errors import fuse_error
+from tboardfs.float_text import shortest
 from tboardfs.model.json_entry import JsonEntry
 
 BFLOAT16 = 14
@@ -66,6 +68,11 @@ def _read_tensor_array(entry: JsonEntry) -> np.ndarray:
     return data
 
 
+def _read_tensor_json(entry: JsonEntry) -> dict[str, Any]:
+    """Describe a source-backed tensor for its JSON file."""
+    return _TensorDType.json(entry.payload["tensor"], _read_tensor_array(entry))
+
+
 class _TensorDType:
     """Map TensorProto dtype ids to NumPy storage.
 
@@ -99,6 +106,17 @@ class _TensorDType:
         22: ("<u4", 16, "<u4"),
         23: ("<u8", 17, "<u8"),
     }
+
+    @staticmethod
+    def json(tensor: dict[str, Any], data: np.ndarray) -> dict[str, Any]:
+        """Return the JSON description of a decoded tensor.
+
+        Bfloat16 decodes to float32 for NPY; its JSON keeps the bfloat16
+        name and digits.
+        """
+        if tensor.get("dtype") == BFLOAT16:
+            return array_to_json(shortest(data, bfloat16=True), dtype="bfloat16")
+        return array_to_json(data)
 
     @staticmethod
     def strings(tensor: dict[str, Any]) -> list[str]:

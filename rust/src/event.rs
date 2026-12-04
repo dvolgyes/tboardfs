@@ -5,6 +5,7 @@ use std::io;
 
 use quick_protobuf::{BytesReader, Error, Result};
 
+use crate::float_text::{Precision, shortest};
 use crate::scalar::Dtype;
 use crate::text::Strings;
 
@@ -197,6 +198,15 @@ impl<'a> Array<'a> {
         numeric_dtype(self.dtype).unwrap().name
     }
 
+    /// Name the source type in JSON: bfloat16 widens to float32 for NPY.
+    pub(crate) fn json_name(&self) -> &'static str {
+        if self.dtype == 14 {
+            "bfloat16"
+        } else {
+            self.dtype_name()
+        }
+    }
+
     pub(crate) fn shape(&self) -> &[u64] {
         &self.shape
     }
@@ -222,6 +232,27 @@ impl<'a> Array<'a> {
             _ => return Cell::Real(self.number(index)),
         };
         Cell::Complex { real, imag, single }
+    }
+
+    /// Return a cell for text, with the shortest digits of its source type.
+    pub(crate) fn text_cell(&self, index: usize) -> Cell<'static> {
+        let precision = match self.dtype {
+            1 | 8 => Precision::Single,
+            14 => Precision::Brain,
+            19 => Precision::Half,
+            _ => Precision::Double,
+        };
+        match self.cell(index) {
+            Cell::Real(Number::Float(value)) => {
+                Cell::Real(Number::Float(shortest(value, precision)))
+            }
+            Cell::Complex { real, imag, single } => Cell::Complex {
+                real: shortest(real, precision),
+                imag: shortest(imag, precision),
+                single,
+            },
+            cell => cell,
+        }
     }
 
     fn number(&self, index: usize) -> Number {

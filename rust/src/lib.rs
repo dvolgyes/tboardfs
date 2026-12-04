@@ -8,6 +8,7 @@ mod disk_index;
 mod embedded_archive;
 mod embedded_native;
 mod event;
+mod float_text;
 mod graph_proto;
 mod histogram;
 mod hparams;

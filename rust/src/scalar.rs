@@ -3,6 +3,7 @@ use std::io::{self, BufWriter, Cursor, Write};
 use zip::write::SimpleFileOptions;
 
 use crate::event::{Cell, Number, half, npy_prefix};
+use crate::float_text::{Precision, half_bits, shortest};
 use crate::table::{self, Format};
 
 const COLUMNS: [(&str, &str, Dtype); 5] = [
@@ -126,6 +127,14 @@ impl Dtype {
         }
     }
 
+    fn precision(self) -> Precision {
+        match self {
+            Self::F16 => Precision::Half,
+            Self::F32 => Precision::Single,
+            _ => Precision::Double,
+        }
+    }
+
     pub(crate) fn cast(self, value: Number) -> Number {
         match self {
             Self::F64 => Number::Float(as_f64(value)),
@@ -201,43 +210,6 @@ impl Dtype {
     }
 }
 
-fn half_bits(value: f64) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 48) as u16) & 0x8000;
-    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
-    let fraction = bits & ((1 << 52) - 1);
-    if exponent_bits == 0x7ff {
-        return sign | if fraction == 0 { 0x7c00 } else { 0x7e00 };
-    }
-    let exponent = exponent_bits - 1023;
-    if exponent > 15 {
-        return sign | 0x7c00;
-    }
-    if exponent < -25 {
-        return sign;
-    }
-    let significand = (1 << 52) | fraction;
-    if exponent < -14 {
-        let shift = (28 - exponent) as u32;
-        let truncated = significand >> shift;
-        let remainder = significand & ((1 << shift) - 1);
-        let midpoint = 1 << (shift - 1);
-        let round = remainder > midpoint || (remainder == midpoint && truncated & 1 != 0);
-        let mantissa = truncated + u64::from(round);
-        return sign | mantissa as u16;
-    }
-    let truncated = significand >> 42;
-    let remainder = significand & ((1 << 42) - 1);
-    let midpoint = 1 << 41;
-    let round = remainder > midpoint || (remainder == midpoint && truncated & 1 != 0);
-    let rounded = truncated + u64::from(round);
-    let exponent = exponent + 15 + if rounded == 2048 { 1 } else { 0 };
-    if exponent >= 31 {
-        sign | 0x7c00
-    } else {
-        sign | ((exponent as u16) << 10) | (rounded as u16 & 0x03ff)
-    }
-}
 fn as_f64(value: Number) -> f64 {
     match value {
         Number::Float(n) => n,
@@ -322,7 +294,10 @@ fn render_ordered<'a>(
             |row, column| {
                 let value = cell(row, &epoch, column);
                 Cell::Real(if column == 4 {
-                    dtype.cast(value)
+                    match dtype.cast(value) {
+                        Number::Float(n) => Number::Float(shortest(n, dtype.precision())),
+                        value => value,
+                    }
                 } else {
                     value
                 })
@@ -503,7 +478,7 @@ mod tests {
             "epoch\tstep\twall_time\trelative_time\tvalue\nnan\t9223372036854775807\t1.0\t0.0\t0.1\n"
         );
         let json = text(row, Dtype::F32, Format::Json);
-        assert!(json.contains("\"value\": 0.10000000149011612"));
+        assert!(json.contains("\"value\": 0.1\n"));
         assert!(json.contains("\"epoch\": null"));
         row.value = Number::Float(std::f64::consts::PI);
         assert!(text(row, Dtype::F16, Format::Csv).ends_with(",3.14\n"));
@@ -580,7 +555,7 @@ mod tests {
                 .unwrap();
         assert!(json.contains("\"epoch\": 7.0,\n    \"step\": 9223372036854775807"));
         assert!(json.contains("\"epoch\": 7.0,\n    \"step\": 9007199254740993"));
-        assert!(json.contains("\"value\": 0.10000000149011612"));
+        assert!(json.contains("\"value\": 0.1\n"));
         assert!(
             json.find("\"step\": 9223372036854775807").unwrap()
                 < json.find("\"step\": 9007199254740993").unwrap()

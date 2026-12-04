@@ -177,7 +177,7 @@ def _assert_typed_parity(
     document = _read_serial_parity(fs, serial, f"{stem}.json", step)
     assert json.loads(document) == {
         "shape": list(_SHAPE),
-        "dtype": str(expected.dtype),
+        "dtype": "bfloat16" if step == 2 else str(expected.dtype),
         "values": expected.tolist(),
     }
 

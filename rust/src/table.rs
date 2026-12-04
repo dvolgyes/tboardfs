@@ -5,6 +5,7 @@ use npyz::WriterBuilder;
 use zip::write::SimpleFileOptions;
 
 use crate::event::{Cell, Number};
+use crate::float_text::write_json;
 
 pub(crate) enum Column {
     Int(&'static str, Vec<i64>),
@@ -214,6 +215,10 @@ fn write_number(output: &mut Vec<u8>, value: Number, json: bool) -> io::Result<(
 }
 
 fn write_float(output: &mut Vec<u8>, value: f64, json: bool) -> io::Result<()> {
+    if value.is_finite() && json {
+        write_json(output, value);
+        return Ok(());
+    }
     if value.is_finite() {
         output.extend_from_slice(ryu::Buffer::new().format_finite(value).as_bytes());
         return Ok(());

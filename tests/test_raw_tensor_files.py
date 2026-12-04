@@ -16,6 +16,7 @@ import pytest
 from test_incremental_parse import _files, _frame
 
 from tboardfs import TensorBoardFS
+from tboardfs.float_text import shortest
 from tboardfs.proto import compat_pb2, mesh_plugin_data_pb2
 
 DT_FLOAT, DT_DOUBLE, DT_UINT8, DT_STRING = 1, 2, 4, 7
@@ -201,5 +202,5 @@ def test_packed_float_raw_files_skip_embedded_detection(
     assert metadata == {
         "dtype": "float32",
         "shape": [16, 16],
-        "values": floats.tolist(),
+        "values": shortest(floats).tolist(),
     }

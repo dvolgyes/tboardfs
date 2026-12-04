@@ -1,29 +1,24 @@
 use std::io::{self, Write};
 
 use crate::event::{Array, Cell, Number};
+use crate::float_text::write_json;
 use crate::table::write_json_string;
 
 const MAX_EMPTY_ARRAY_NODES: usize = 65_536;
 
 pub(crate) fn json(array: &Array<'_>) -> io::Result<Option<Vec<u8>>> {
-    let dtype = array.dtype_name();
+    let dtype = array.json_name();
     let shape = array.shape();
     let len = array.len();
     let bytes = array.as_bytes();
     match dtype {
-        "float32" => json_values(dtype, shape, len, |output, i| {
-            let start = i * size_of::<f32>();
-            let value = f32::from_le_bytes(bytes[start..][..4].try_into().unwrap());
-            write_float(output, f64::from(value));
-            Ok(())
-        }),
         "float64" => json_values(dtype, shape, len, |output, i| {
             let start = i * size_of::<f64>();
             let value = f64::from_le_bytes(bytes[start..][..8].try_into().unwrap());
             write_float(output, value);
             Ok(())
         }),
-        _ => json_array(dtype, shape, len, |i| array.cell(i)),
+        _ => json_array(dtype, shape, len, |i| array.text_cell(i)),
     }
 }
 
@@ -134,7 +129,7 @@ fn write_cell(output: &mut Vec<u8>, cell: Cell<'_>) -> io::Result<()> {
 
 fn write_float(output: &mut Vec<u8>, value: f64) {
     if value.is_finite() {
-        output.extend_from_slice(ryu::Buffer::new().format_finite(value).as_bytes());
+        write_json(output, value);
     } else {
         output.extend_from_slice(if value.is_nan() {
             b"\"NaN\""

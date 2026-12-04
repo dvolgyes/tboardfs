@@ -7,6 +7,7 @@ import numpy as np
 from tboardfs.array_json import array_to_json
 from tboardfs.constants import DT_STRING
 from tboardfs.custom_scalars import custom_scalar_layout_json
+from tboardfs.float_text import shortest
 from tboardfs.hparams import hparams_json
 from tboardfs.leaf_spec import LeafSpec
 from tboardfs.mesh import mesh_nodes
@@ -14,7 +15,7 @@ from tboardfs.model import JsonEntry
 from tboardfs.paths import _Paths
 from tboardfs.run_files import RunFiles
 from tboardfs.skip_failure import skip_failure
-from tboardfs.tensor import _TensorDType, tensor_to_array
+from tboardfs.tensor import BFLOAT16, _TensorDType, tensor_to_array
 
 # Row order of the pr_curves tensor, from the TensorBoard pr_curve plugin.
 PR_CURVE_ROWS = (
@@ -120,11 +121,15 @@ class _TypedPluginFiles:
         files: RunFiles, entry: JsonEntry, step_digits: int, *, npy: bool
     ) -> set[int]:
         """Add PR curve tables and, when enabled, the NPY tensor."""
-        data = tensor_to_array(entry.payload.get("tensor") or {})
+        tensor = entry.payload.get("tensor") or {}
+        data = tensor_to_array(tensor)
         if data is None or data.size == 0:
             return set()
         step = _Paths.step_name(entry.step, step_digits)
-        table = _TypedPluginFiles.pr_curve_table(data)
+        values = (
+            shortest(data, bfloat16=True) if tensor.get("dtype") == BFLOAT16 else data
+        )
+        table = _TypedPluginFiles.pr_curve_table(values)
         for fmt in ("json", "tsv"):
             files.add(
                 ("pr_curves",),
@@ -165,7 +170,7 @@ class _TypedPluginFiles:
             if array is None:
                 return set()
             data = array
-            json_data = array_to_json(array)
+            json_data = _TensorDType.json(tensor, array)
         step = _Paths.step_name(entry.step, step_digits)
         files.add(
             ("tensors",),
