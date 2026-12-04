@@ -13,11 +13,13 @@ mod fallback;
 
 pub(crate) mod cache;
 mod control;
+mod schema;
 
 pub(crate) use control::Control;
 
 const MAX_ITEMS: usize = 65_536;
-const MAX_GROUP_DEPTH: u8 = 16;
+/// Nesting limit of messages and groups in one Event, as in Python's upb parser.
+const MAX_DEPTH: u8 = 100;
 const DT_STRING: u32 = 7;
 pub(crate) const LARGE_TENSOR: usize = 1024;
 const MAX_REPEATED_TENSOR_BYTES: usize = 1024;
@@ -302,9 +304,13 @@ fn limit(message: &str) -> Error {
     Error::Message(format!("{LIMIT}{message}"))
 }
 
-/// Whether a decode failed on a limit rather than on invalid protobuf.
-pub(crate) fn over_limit(err: &Error) -> bool {
-    matches!(err, Error::Message(message) if message.starts_with(LIMIT))
+/// Why a record yields no Event.
+#[derive(Debug)]
+pub(crate) enum Failure {
+    /// The record is not a valid Event protobuf, so the event file is corrupt.
+    Invalid(Error),
+    /// The record is a valid Event that this decoder cannot index; the scan skips it.
+    Skipped(Error),
 }
 
 fn invalid_data(message: &'static str) -> io::Error {
@@ -374,7 +380,7 @@ impl<'a> Wire<'a> {
             2 => {
                 self.bytes()?;
             }
-            3 if depth < MAX_GROUP_DEPTH => {
+            3 if depth < MAX_DEPTH => {
                 let end = tag + 1;
                 loop {
                     let field = self.next()?.ok_or(Error::UnexpectedEndOfBuffer)?;
@@ -527,8 +533,9 @@ impl Default for Budget {
     }
 }
 
-pub(crate) fn decode(data: &[u8]) -> Result<Event<'_>> {
-    decode_projection(data, None)
+pub(crate) fn decode(data: &[u8]) -> std::result::Result<Event<'_>, Failure> {
+    schema::validate(data).map_err(Failure::Invalid)?;
+    decode_projection(data, None).map_err(Failure::Skipped)
 }
 
 fn decode_projection<'a>(

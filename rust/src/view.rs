@@ -1002,21 +1002,26 @@ fn index_shard(
     let digits = options.step_digits;
     let profiles = OnceCell::new();
     let scan = record::scan_from(&source.file, start, source.len, |batch| {
-        let mut consume = |(frame, event): (record::Frame<'_>, quick_protobuf::Result<event::Event<'_>>)| {
-                let event = match event.and_then(|event| index.metadata.resolve(frame.data, event)) {
+        let mut consume = |(frame, event): (record::Frame<'_>, Result<event::Event<'_>, event::Failure>)| {
+                let event = match event {
+                    Ok(event) => index.metadata.resolve(frame.data, event),
+                    Err(event::Failure::Skipped(err)) => Err(err),
+                    Err(event::Failure::Invalid(err)) => {
+                        let reason = "the record is not a valid Event protobuf";
+                        log::debug!("{}: {reason} at byte {}: {err}", shard.path.display(), frame.offset);
+                        corrupt = Some((frame.offset, reason));
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                    }
+                };
+                let event = match event {
                     Ok(event) => Some(event),
-                    Err(err) if event::over_limit(&err) => {
+                    Err(err) => {
                         log::warn!(
                             "{}: skipping the record at byte {}: {err}",
                             shard.path.display(),
                             frame.offset
                         );
                         None
-                    }
-                    Err(_) => {
-                        let reason = "the record is not a valid Event protobuf";
-                        corrupt = Some((frame.offset, reason));
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
                     }
                 };
                 *checkpoint = Some(frame.checkpoint());
@@ -1559,6 +1564,18 @@ mod tests {
     const NOT_EVENT: &str = "the record is not a valid Event protobuf";
     const NESTED_GARBAGE: &[u8] =
         b"\x10\x02\x2a\x10\x0a\x0e\x0a\x03mid\x4a\x02\x0f\x00\x15\x00\x00\x80\x3f";
+    const MID: &[u8] = b"\x10\x02\x2a\x0c\x0a\x0a\x0a\x03mid\x15\x00\x00\x80\x3f";
+    const BAD_STRINGS: [(&str, &[u8]); 9] = [
+        ("log_message", b"\x10\x02\x32\x04\x12\x02\xff\xfe"),
+        ("session_log", b"\x10\x02\x3a\x04\x1a\x02\xff\xfe"),
+        ("checkpoint_path", b"\x10\x02\x3a\x03\x12\x01\xff"),
+        ("source_writer", b"\x10\x02\x52\x03\x0a\x01\xff"),
+        ("tagged_tag", b"\x10\x02\x42\x03\x0a\x01\xff"),
+        ("audio_content_type", b"\x10\x02\x2a\x07\x0a\x05\x32\x03\x2a\x01\xff"),
+        ("resource_device", b"\x10\x02\x2a\x0b\x0a\x09\x42\x07\x08\x14\x72\x03\x0a\x01\xff"),
+        ("surrogate", b"\x10\x02\x32\x05\x12\x03\xed\xa0\x80"),
+        ("overlong", b"\x10\x02\x32\x04\x12\x02\xc0\x80"),
+    ];
 
     fn expected(valid: usize, reason: &str) -> String {
         format!(
@@ -1677,6 +1694,46 @@ mod tests {
         assert!(has(&dir, "before"));
         assert!(!has(&dir, "mid") && !has(&dir, "after"));
         assert_eq!(warning(&dir), Some(expected(44, NOT_EVENT)));
+    }
+
+    #[test]
+    fn invalid_utf8_in_any_string_field_is_corruption() {
+        for (field, payload) in BAD_STRINGS {
+            let mut bytes = scalar("before", 1);
+            bytes.extend(frame(payload));
+            bytes.extend(scalar("after", 3));
+            let dir = render(&bytes);
+            assert!(has(&dir, "before") && !has(&dir, "after"), "{field}");
+            assert_eq!(warning(&dir), Some(expected(44, NOT_EVENT)), "{field}");
+        }
+    }
+
+    #[test]
+    fn unknown_groups_nest_up_to_the_parser_limit() {
+        let file = |depth: usize| {
+            let mut event = MID.to_vec();
+            event.extend(std::iter::repeat_n(0x7b, depth));
+            event.extend(std::iter::repeat_n(0x7c, depth));
+            let mut bytes = scalar("before", 1);
+            bytes.extend(frame(&event));
+            bytes.extend(scalar("after", 3));
+            bytes
+        };
+        let dir = render(&file(100));
+        assert!(has(&dir, "before") && has(&dir, "mid") && has(&dir, "after"));
+        assert_eq!(warning(&dir), None);
+        let dir = render(&file(101));
+        assert!(has(&dir, "before") && !has(&dir, "mid") && !has(&dir, "after"));
+        assert_eq!(warning(&dir), Some(expected(44, NOT_EVENT)));
+    }
+
+    #[test]
+    fn wire_type_mismatch_is_an_unknown_field() {
+        let mut event = b"\x28\x01\x12\x01\x00".to_vec();
+        event.extend(MID);
+        let dir = render(&frame(&event));
+        assert!(has(&dir, "mid"));
+        assert_eq!(warning(&dir), None);
     }
 
     #[test]

@@ -20,7 +20,7 @@ use rustix::process::geteuid;
 
 use crate::source::Source;
 
-const MAGIC: &[u8; 8] = b"TBIDX\0\x01\0";
+const MAGIC: &[u8; 8] = b"TBIDX\0\x02\0";
 const END: &[u8; 8] = b"TBIDXEND";
 const HEADER: usize = 52;
 const ENTRY: usize = 28;

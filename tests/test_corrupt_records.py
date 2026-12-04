@@ -19,6 +19,19 @@ HEADER = (
 NESTED_GARBAGE = (
     b"\x10\x02\x2a\x10\x0a\x0e\x0a\x03mid\x4a\x02\x0f\x00\x15\x00\x00\x80\x3f"
 )
+NOT_EVENT = "the record is not a valid Event protobuf"
+MID = b"\x10\x02\x2a\x0c\x0a\x0a\x0a\x03mid\x15\x00\x00\x80\x3f"
+BAD_STRINGS = {
+    "log_message": b"\x10\x02\x32\x04\x12\x02\xff\xfe",
+    "session_log": b"\x10\x02\x3a\x04\x1a\x02\xff\xfe",
+    "checkpoint_path": b"\x10\x02\x3a\x03\x12\x01\xff",
+    "source_writer": b"\x10\x02\x52\x03\x0a\x01\xff",
+    "tagged_tag": b"\x10\x02\x42\x03\x0a\x01\xff",
+    "audio_content_type": b"\x10\x02\x2a\x07\x0a\x05\x32\x03\x2a\x01\xff",
+    "resource_device": b"\x10\x02\x2a\x0b\x0a\x09\x42\x07\x08\x14\x72\x03\x0a\x01\xff",
+    "surrogate": b"\x10\x02\x32\x05\x12\x03\xed\xa0\x80",
+    "overlong": b"\x10\x02\x32\x04\x12\x02\xc0\x80",
+}
 
 
 def _expected(valid: int, reason: str) -> str:
@@ -76,6 +89,35 @@ def test_malformed_nested_message_is_corruption(tmp_path: Path) -> None:
 
     assert _tags(fs) == {"before"}
     assert _warning(fs) == _expected(44, "the record is not a valid Event protobuf")
+
+
+@pytest.mark.parametrize("payload", BAD_STRINGS.values(), ids=BAD_STRINGS.keys())
+def test_invalid_utf8_in_any_string_field_is_corruption(
+    tmp_path: Path, payload: bytes
+) -> None:
+    fs = _mount(tmp_path, _scalar("before", 1) + _frame(payload) + _scalar("after", 3))
+
+    assert _tags(fs) == {"before"}
+    assert _warning(fs) == _expected(44, NOT_EVENT)
+
+
+def test_unknown_groups_nest_up_to_the_parser_limit(tmp_path: Path) -> None:
+    def groups(depth: int) -> bytes:
+        return _frame(MID + b"\x7b" * depth + b"\x7c" * depth)
+
+    fs = _mount(tmp_path, _scalar("before", 1) + groups(100) + _scalar("after", 3))
+    assert (_tags(fs), _warning(fs)) == ({"before", "mid", "after"}, None)
+
+    (tmp_path / NAME).write_bytes(
+        _scalar("before", 1) + groups(101) + _scalar("after", 3)
+    )
+    assert (_tags(fs), _warning(fs)) == ({"before"}, _expected(44, NOT_EVENT))
+
+
+def test_wire_type_mismatch_is_an_unknown_field(tmp_path: Path) -> None:
+    fs = _mount(tmp_path, _frame(b"\x28\x01\x12\x01\x00" + MID))
+
+    assert (_tags(fs), _warning(fs)) == ({"mid"}, None)
 
 
 def test_zero_filled_region_stops_the_scan_with_a_warning(tmp_path: Path) -> None:

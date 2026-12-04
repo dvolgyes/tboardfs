@@ -6,7 +6,7 @@
 # [tool.uv.sources]
 # tboardfs = { path = ".." }
 # ///
-"""Generate the Rust RunMetadata descriptor set from the vendored protobufs."""
+"""Generate the Rust Event and RunMetadata descriptor sets from the vendored protobufs."""
 
 import sys
 from pathlib import Path
@@ -14,7 +14,7 @@ from pathlib import Path
 from google.protobuf.descriptor import FileDescriptor
 from google.protobuf.descriptor_pb2 import FileDescriptorSet
 
-from tboardfs.proto._messages import RUN_METADATA
+from tboardfs.proto._messages import EVENT, RUN_METADATA
 
 
 def descriptor_bytes(root: FileDescriptor) -> bytes:
@@ -38,8 +38,8 @@ if __name__ == "__main__":
     output = (
         Path(sys.argv[1])
         if len(sys.argv) > 1
-        else (
-            Path(__file__).resolve().parents[1] / "rust/src/run_metadata_descriptor.bin"
-        )
+        else Path(__file__).resolve().parents[1] / "rust/src"
     )
-    output.write_bytes(descriptor_bytes(RUN_METADATA.DESCRIPTOR.file))
+    for name, message in (("event", EVENT), ("run_metadata", RUN_METADATA)):
+        path = output / f"{name}_descriptor.bin"
+        path.write_bytes(descriptor_bytes(message.DESCRIPTOR.file))
