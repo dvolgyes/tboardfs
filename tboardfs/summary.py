@@ -20,6 +20,7 @@ _TENSOR_VALUE_FIELDS = (
     (13, "half_val"),
     (16, "uint32_val"),
     (17, "uint64_val"),
+    (18, "float8_val"),
 )
 _PACKED_FIELDS = frozenset(("dtype", "shape", "tensor_content"))
 _MAX_TENSOR_RANK = 254

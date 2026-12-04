@@ -230,9 +230,9 @@ def test_string_tensors_load_without_pickle(tmp_path: Path) -> None:
     assert data.tolist() == [["a", "bé"], ["c\n", "d"]]
 
 
-@pytest.mark.parametrize("dtype", [0, 20, 21, *range(24, 34), 101])
+@pytest.mark.parametrize("dtype", [0, 20, 21, 35, 101])
 def test_a_dtype_that_numpy_cannot_hold_does_not_decode(dtype: int) -> None:
-    """Float8, 4-bit, 2-bit, resource, variant and reference bytes are not guessed."""
+    """Invalid, resource, variant, unknown and reference bytes are not guessed."""
     tensor = {"dtype": dtype, "shape": [4], "tensor_content": b"\x01\x02\x03\x04"}
 
     assert tensor_to_array(tensor) is None

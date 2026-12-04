@@ -2,6 +2,7 @@
 
 const HALF_DIGITS: usize = 5;
 const BRAIN_DIGITS: usize = 4;
+const SINGLE_DIGITS: usize = 9;
 
 /// The binary format that a float value comes from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,6 +11,124 @@ pub(crate) enum Precision {
     Brain,
     Single,
     Double,
+    Mini(Minifloat),
+}
+
+/// The values that a minifloat keeps at the top or bottom of its patterns.
+///
+/// `Ieee` has infinities and NaNs at the largest exponent, `Fn` has one NaN
+/// magnitude at the top and no infinity, `Fnuz` has one NaN at the pattern of
+/// negative zero, and `Finite` has none.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Specials {
+    Ieee,
+    Fn,
+    Fnuz,
+    Finite,
+}
+
+/// A float format of at most 8 bits whose values widen exactly to f32.
+///
+/// A format without mantissa bits has no subnormals.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Minifloat {
+    pub(crate) name: &'static str,
+    exponent: u32,
+    mantissa: u32,
+    bias: i32,
+    specials: Specials,
+    signed: bool,
+}
+
+impl Minifloat {
+    /// Return the format of a TensorProto dtype id, if it is a minifloat.
+    pub(crate) fn of(dtype: u32) -> Option<Self> {
+        let (name, exponent, mantissa, bias, specials, signed) = match dtype {
+            24 => ("float8_e5m2", 5, 2, 15, Specials::Ieee, true),
+            25 => ("float8_e4m3fn", 4, 3, 7, Specials::Fn, true),
+            26 => ("float8_e4m3fnuz", 4, 3, 8, Specials::Fnuz, true),
+            27 => ("float8_e4m3b11fnuz", 4, 3, 11, Specials::Fnuz, true),
+            28 => ("float8_e5m2fnuz", 5, 2, 16, Specials::Fnuz, true),
+            33 => ("float4_e2m1fn", 2, 1, 1, Specials::Finite, true),
+            34 => ("float8_e8m0fnu", 8, 0, 127, Specials::Fn, false),
+            _ => return None,
+        };
+        Some(Self {
+            name,
+            exponent,
+            mantissa,
+            bias,
+            specials,
+            signed,
+        })
+    }
+
+    fn magnitude_bits(self) -> u32 {
+        self.exponent + self.mantissa
+    }
+
+    /// Return the value of a pattern; the bits above the format are ignored.
+    ///
+    /// A NaN keeps the sign bit of its pattern, as IEEE widening does.
+    pub(crate) fn value(self, pattern: u8) -> f32 {
+        let bits = self.magnitude_bits();
+        let pattern = u32::from(pattern) & ((1 << (bits + u32::from(self.signed))) - 1);
+        let magnitude = pattern & ((1 << bits) - 1);
+        let negative = pattern != magnitude;
+        let exponent = magnitude >> self.mantissa;
+        let fraction = magnitude & ((1 << self.mantissa) - 1);
+        let top = exponent == (1 << self.exponent) - 1;
+        let scale = |whole: u32, power: i32| (f64::from(whole) * 2f64.powi(power)) as f32;
+        let value = match self.specials {
+            Specials::Ieee if top => {
+                if fraction == 0 {
+                    f32::INFINITY
+                } else {
+                    f32::NAN
+                }
+            }
+            Specials::Fn if top && fraction == (1 << self.mantissa) - 1 => f32::NAN,
+            Specials::Fnuz if negative && magnitude == 0 => f32::NAN,
+            _ if exponent == 0 && self.mantissa > 0 => {
+                scale(fraction, 1 - self.bias - self.mantissa as i32)
+            }
+            _ => scale(
+                (1 << self.mantissa) | fraction,
+                exponent as i32 - self.bias - self.mantissa as i32,
+            ),
+        };
+        if negative { -value } else { value }
+    }
+
+    /// Return the shortest decimal that reads back as `value`, as an f64.
+    ///
+    /// A decimal reads back as the format value nearest to it, with ties to
+    /// the even pattern. The largest finite magnitude, and the smallest one
+    /// of a format without zero, round as if the gap on their open side were
+    /// the gap on their other side.
+    fn shortest(self, value: f64) -> f64 {
+        let size = value.abs();
+        let magnitudes: Vec<f64> = (0..1u32 << self.magnitude_bits())
+            .map(|pattern| f64::from(self.value(pattern as u8)))
+            .take_while(|magnitude| magnitude.is_finite())
+            .collect();
+        let index = magnitudes
+            .iter()
+            .position(|&magnitude| magnitude == size)
+            .expect("value is exact in its format");
+        let lower = index.checked_sub(1).map(|below| size - magnitudes[below]);
+        let upper = magnitudes.get(index + 1).map(|above| above - size);
+        let below = lower.or(upper).unwrap_or(0.0) / 2.0;
+        let above = upper.unwrap_or(below * 2.0) / 2.0;
+        let even = index % 2 == 0;
+        nearest(value, SINGLE_DIGITS, |candidate| {
+            let offset = candidate.abs() - size;
+            candidate != 0.0
+                && (candidate < 0.0) == (value < 0.0)
+                && (-below < offset && offset < above
+                    || even && (offset == -below || offset == above))
+        })
+    }
 }
 
 /// Return the f64 nearest to the shortest decimal that reads back as `value`
@@ -34,20 +153,28 @@ pub(crate) fn shortest(value: f64, precision: Precision) -> f64 {
         Precision::Brain => nearest(value, BRAIN_DIGITS, |candidate| {
             brain_bits(candidate) == brain_bits(value)
         }),
+        Precision::Mini(format) => format.shortest(value),
     }
 }
 
+/// Return the decimals of some digits nearest to `value`, nearest first.
+fn near(value: f64, digits: usize) -> [f64; 3] {
+    let precision = digits - 1;
+    let text = format!("{value:.precision$e}");
+    let (mantissa, exponent) = text.split_once('e').expect("scientific float");
+    let whole: i64 = mantissa.replace('.', "").parse().expect("valid mantissa");
+    let scale = exponent.parse::<i32>().expect("valid exponent") - precision as i32;
+    [0, -1, 1].map(|step| {
+        format!("{}e{scale}", whole + step)
+            .parse()
+            .expect("valid float")
+    })
+}
+
 fn nearest(value: f64, most: usize, same: impl Fn(f64) -> bool) -> f64 {
-    for precision in 0..most {
-        let text = format!("{value:.precision$e}");
-        let (mantissa, exponent) = text.split_once('e').expect("scientific float");
-        let whole: i64 = mantissa.replace('.', "").parse().expect("valid mantissa");
-        let scale = exponent.parse::<i32>().expect("valid exponent") - precision as i32;
+    for digits in 1..=most {
         let mut best: Option<f64> = None;
-        for step in [0, -1, 1] {
-            let candidate: f64 = format!("{}e{scale}", whole + step)
-                .parse()
-                .expect("valid float");
+        for candidate in near(value, digits) {
             if same(candidate)
                 && best.is_none_or(|best| (candidate - value).abs() < (best - value).abs())
             {

@@ -22,7 +22,7 @@ def test_tensor_keeps_all_supported_values_regardless_of_dtype() -> None:
     tensor.half_val.append(0)
     tensor.uint32_val.append((1 << 32) - 1)
     tensor.uint64_val.append((1 << 64) - 1)
-    tensor.float8_val = b"ignored"
+    tensor.float8_val = b"\x00\xff"
     unknown_field_100 = b"\xa0\x06\x01"
     tensor.MergeFromString(unknown_field_100)
 
@@ -45,6 +45,7 @@ def test_tensor_keeps_all_supported_values_regardless_of_dtype() -> None:
                     13: [0],
                     16: [(1 << 32) - 1],
                     17: [(1 << 64) - 1],
+                    18: [0, 255],
                 },
                 "string_val": [b"", b"\xff"],
             },

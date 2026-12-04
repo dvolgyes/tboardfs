@@ -10,6 +10,7 @@ from tboardfs.constants import DT_STRING, MAX_REPEATED_TENSOR_BYTES
 from tboardfs.decode import _Decode
 from tboardfs.errors import fuse_error
 from tboardfs.float_text import shortest
+from tboardfs.minifloat import MINIFLOATS, Minifloat
 from tboardfs.model.json_entry import JsonEntry
 
 BFLOAT16 = 14
@@ -40,7 +41,9 @@ def tensor_to_array(
         if len(content) % np.dtype(storage).itemsize:
             return None
         values = np.frombuffer(bytes(content), dtype=storage)
-        if copy_content and dtype != BFLOAT16:
+        if dtype in _TensorDType.LOW_BITS:
+            values = _TensorDType.low_bits(values, dtype)
+        elif copy_content and dtype != BFLOAT16 and dtype not in MINIFLOATS:
             values = values.copy()
     else:
         all_values = tensor.get("values", {})
@@ -48,8 +51,14 @@ def tensor_to_array(
         if not _TensorDType.fits(raw_values, field_dtype, storage):
             return None
         values = np.asarray(raw_values, dtype=field_dtype).view(storage)
+        if dtype in _TensorDType.LOW_BITS and not np.array_equal(
+            _TensorDType.low_bits(values, dtype), values
+        ):
+            return None
     if dtype == BFLOAT16:
         values = _TensorDType.widen_bfloat16(values)
+    elif (minifloat := Minifloat.of(dtype)) is not None:
+        values = minifloat.table()[values]
     return _TensorDType.shaped(values, tensor, fill=not content)
 
 
@@ -80,8 +89,10 @@ class _TensorDType:
     TensorProto field number of its repeated values, and the dtype of one
     item in that field. half_val holds 16-bit patterns, and the complex
     fields hold real and imaginary parts in turn, so their items are viewed
-    as the storage dtype. NumPy has no bfloat16; it widens exactly to
-    float32. Float8, 4-bit and resource/variant tensors are not decoded.
+    as the storage dtype. NumPy has no bfloat16, float8 or float4; each
+    widens exactly to float32 from its 16-bit pattern or its byte. A 2- or
+    4-bit integer is one int_val item or one tensor_content byte, and
+    becomes int8 or uint8. Resource and variant tensors are not decoded.
     """
 
     SPECS: ClassVar[dict[int, tuple[str, int, str]]] = {
@@ -105,18 +116,44 @@ class _TensorDType:
         19: ("<f2", 13, "<u2"),
         22: ("<u4", 16, "<u4"),
         23: ("<u8", 17, "<u8"),
+        **dict.fromkeys(MINIFLOATS, ("u1", 18, "u1")),
+        29: ("i1", 7, "i1"),
+        30: ("u1", 7, "u1"),
+        31: ("i1", 7, "i1"),
+        32: ("u1", 7, "u1"),
+    }
+    LOW_BITS: ClassVar[dict[int, tuple[str, int]]] = {
+        29: ("int4", 4),
+        30: ("uint4", 4),
+        31: ("int2", 2),
+        32: ("uint2", 2),
     }
 
     @staticmethod
     def json(tensor: dict[str, Any], data: np.ndarray) -> dict[str, Any]:
         """Return the JSON description of a decoded tensor.
 
-        Bfloat16 decodes to float32 for NPY; its JSON keeps the bfloat16
-        name and digits.
+        A narrow float decodes to float32 for NPY, and a 2- or 4-bit integer
+        to int8 or uint8; the JSON keeps the source type's name and digits.
         """
-        if tensor.get("dtype") == BFLOAT16:
-            return array_to_json(shortest(data, bfloat16=True), dtype="bfloat16")
+        dtype = tensor.get("dtype")
+        if dtype == BFLOAT16:
+            return array_to_json(shortest(data, narrow=BFLOAT16), dtype="bfloat16")
+        if (minifloat := Minifloat.of(dtype)) is not None:
+            narrow = shortest(data, narrow=dtype)
+            return array_to_json(narrow, dtype=minifloat.name)
+        if dtype in _TensorDType.LOW_BITS:
+            return array_to_json(data, dtype=_TensorDType.LOW_BITS[dtype][0])
         return array_to_json(data)
+
+    @staticmethod
+    def low_bits(values: np.ndarray, dtype: int) -> np.ndarray:
+        """Keep the low bits of each item, sign-extended for a signed type."""
+        bits = _TensorDType.LOW_BITS[dtype][1]
+        low = values.astype(np.int16) & ((1 << bits) - 1)
+        if values.dtype.kind == "i":
+            low -= (low >> (bits - 1)) << bits
+        return low.astype(values.dtype)
 
     @staticmethod
     def strings(tensor: dict[str, Any]) -> list[str]:
@@ -174,7 +211,8 @@ class _TensorDType:
         if spec is None or size <= 0:
             return False
         storage_width = np.dtype(spec[0]).itemsize
-        array_width = np.dtype("<f4").itemsize if dtype == BFLOAT16 else storage_width
+        widened = dtype == BFLOAT16 or dtype in MINIFLOATS
+        array_width = np.dtype("<f4").itemsize if widened else storage_width
         count = _TensorDType._shape_size(tensor.get("shape") or (), array_width)
         return count is not None and size == count * storage_width
 

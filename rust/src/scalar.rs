@@ -71,12 +71,12 @@ impl Dtypes {
 impl Dtype {
     pub(crate) fn tensor(id: u32) -> Option<Self> {
         Some(match id {
-            1 | 14 => Self::F32,
+            1 | 14 | 24..=28 | 33 | 34 => Self::F32,
             2 => Self::F64,
             3 | 13 => Self::I32,
-            4 | 12 => Self::U8,
+            4 | 12 | 30 | 32 => Self::U8,
             5 | 15 => Self::I16,
-            6 | 11 => Self::I8,
+            6 | 11 | 29 | 31 => Self::I8,
             9 => Self::I64,
             10 => Self::Bool,
             16 | 17 => Self::U16,

@@ -7,15 +7,16 @@ import numpy as np
 from tboardfs.array_json import array_to_json
 from tboardfs.constants import DT_STRING
 from tboardfs.custom_scalars import custom_scalar_layout_json
-from tboardfs.float_text import shortest
+from tboardfs.float_text import BFLOAT16, shortest
 from tboardfs.hparams import hparams_json
 from tboardfs.leaf_spec import LeafSpec
 from tboardfs.mesh import mesh_nodes
+from tboardfs.minifloat import MINIFLOATS
 from tboardfs.model import JsonEntry
 from tboardfs.paths import _Paths
 from tboardfs.run_files import RunFiles
 from tboardfs.skip_failure import skip_failure
-from tboardfs.tensor import BFLOAT16, _TensorDType, tensor_to_array
+from tboardfs.tensor import _TensorDType, tensor_to_array
 
 # Row order of the pr_curves tensor, from the TensorBoard pr_curve plugin.
 PR_CURVE_ROWS = (
@@ -126,9 +127,9 @@ class _TypedPluginFiles:
         if data is None or data.size == 0:
             return set()
         step = _Paths.step_name(entry.step, step_digits)
-        values = (
-            shortest(data, bfloat16=True) if tensor.get("dtype") == BFLOAT16 else data
-        )
+        dtype = tensor.get("dtype")
+        narrow = dtype == BFLOAT16 or dtype in MINIFLOATS
+        values = shortest(data, narrow=dtype) if narrow else data
         table = _TypedPluginFiles.pr_curve_table(values)
         for fmt in ("json", "tsv"):
             files.add(

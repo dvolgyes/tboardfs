@@ -22,6 +22,7 @@ from tboardfs.proto import compat_pb2
 NUMBER = re.compile(r'(?<![\w"])-?\d[\d.e+-]*')
 TOKEN = re.compile(rf'"[^"]*"|{NUMBER.pattern}|true|false')
 DT_BFLOAT16, DT_HALF = 14, 19
+DT_FLOAT8_E4M3FN = 25
 F16 = [0xFBFF, 0xAE66, 0x0001, 0x0400, 0x3555, 0x7BFF]
 BF16 = [0xFF7F, 0xBDCD, 0x0001, 0x0080, 0x3EAB, 0x7F7F]
 F32 = [-3.4028235e38, -0.1, 1e-45, 1.1754944e-38, 1 / 3, 3.4028235e38]
@@ -158,7 +159,7 @@ def test_every_pattern_reads_back_from_its_shortest_digits(name: str) -> None:
     _, values, most, _ = EVERY[name]
     finite = values[np.isfinite(values)]
 
-    text = shortest(finite, bfloat16=name == "bfloat16")
+    text = shortest(finite, narrow=DT_BFLOAT16 if name == "bfloat16" else None)
 
     if name == "bfloat16":
         single = text.astype(np.float32).view("<u4")
@@ -228,6 +229,7 @@ def test_a_scalar_has_the_digits_of_its_type(
         (1, np.full((6, 1), 0.1, "<f4")),
         (DT_HALF, np.full((6, 1), 0x2E66, "<u2")),
         (DT_BFLOAT16, np.full((6, 1), 0x3DCD, "<u2")),
+        (DT_FLOAT8_E4M3FN, np.full((6, 1), 0x1D, "u1")),
     ],
 )
 @pytest.mark.parametrize("fmt", ["tsv", "json"])

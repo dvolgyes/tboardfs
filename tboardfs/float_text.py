@@ -4,19 +4,24 @@ import math
 
 import numpy as np
 
+from tboardfs.decimals import near
+from tboardfs.minifloat import Minifloat
+
+BFLOAT16 = 14
 _BFLOAT16_DIGITS = 4
 
 
-def shortest(values: np.ndarray, *, bfloat16: bool = False) -> np.ndarray:
+def shortest(values: np.ndarray, *, narrow: int | None = None) -> np.ndarray:
     """Return float64 values that print as the shortest digits of their own type.
 
     A narrow float widened to float64 prints float64 digits, such as
     0.10000000149011612 for float32 0.1. Each returned value is the float64
     nearest to the shortest decimal that reads back as the same value in the
     source type, so the float64 text of the value is that decimal. Complex64
-    becomes complex128 in the same way. Bfloat16 values come as the float32
-    values they encode. Other arrays, such as float64, integers or empty
-    arrays, are returned as they are.
+    becomes complex128 in the same way. Narrow is the TensorProto dtype of a
+    bfloat16 or MINIFLOATS format whose values come as the float32 values
+    they encode. Other arrays, such as float64, integers or empty arrays,
+    are returned as they are.
     """
     if (
         not values.size
@@ -28,9 +33,11 @@ def shortest(values: np.ndarray, *, bfloat16: bool = False) -> np.ndarray:
     if values.dtype == np.complex64:
         pairs = shortest(flat.view(np.float32))
         return pairs.view(np.complex128).reshape(values.shape)
+    if (minifloat := Minifloat.of(narrow)) is not None:
+        return minifloat.shortest(flat).reshape(values.shape)
     width = np.dtype(f"<u{values.dtype.itemsize}")
     patterns, inverse = np.unique(flat.view(width), return_inverse=True)
-    if bfloat16:
+    if narrow == BFLOAT16:
         table = np.array([_bfloat16(int(bits)) for bits in patterns >> 16])
     else:
         table = patterns.view(values.dtype).astype(str).astype(np.float64)
@@ -47,11 +54,7 @@ def _bfloat16(bits: int) -> float:
     if not math.isfinite(value) or value == 0:
         return value
     for digits in range(1, _BFLOAT16_DIGITS + 1):
-        mantissa, exponent = f"{value:.{digits - 1}e}".split("e")
-        whole = int(mantissa.replace(".", ""))
-        scale = int(exponent) - digits + 1
-        near = [float(f"{whole + step}e{scale}") for step in (0, -1, 1)]
-        exact = [c for c in near if _bfloat16_bits(c) == bits]
+        exact = [c for c in near(value, digits) if _bfloat16_bits(c) == bits]
         if exact:
             return min(exact, key=lambda c: abs(c - value))
     raise AssertionError(f"bfloat16 {bits:#06x} needs more than 4 digits")

@@ -5,7 +5,7 @@ use std::io;
 
 use quick_protobuf::{BytesReader, Error, Result};
 
-use crate::float_text::{Precision, shortest};
+use crate::float_text::{Minifloat, Precision, shortest};
 use crate::scalar::Dtype;
 use crate::text::Strings;
 
@@ -198,12 +198,16 @@ impl<'a> Array<'a> {
         numeric_dtype(self.dtype).unwrap().name
     }
 
-    /// Name the source type in JSON: bfloat16 widens to float32 for NPY.
+    /// Name the source type in JSON: a narrow float widens to float32 for
+    /// NPY, and a 2- or 4-bit integer to int8 or uint8.
     pub(crate) fn json_name(&self) -> &'static str {
-        if self.dtype == 14 {
-            "bfloat16"
-        } else {
-            self.dtype_name()
+        match self.dtype {
+            14 => "bfloat16",
+            29 => "int4",
+            30 => "uint4",
+            31 => "int2",
+            32 => "uint2",
+            dtype => Minifloat::of(dtype).map_or_else(|| self.dtype_name(), |format| format.name),
         }
     }
 
@@ -240,7 +244,7 @@ impl<'a> Array<'a> {
             1 | 8 => Precision::Single,
             14 => Precision::Brain,
             19 => Precision::Half,
-            _ => Precision::Double,
+            dtype => Minifloat::of(dtype).map_or(Precision::Double, Precision::Mini),
         };
         match self.cell(index) {
             Cell::Real(Number::Float(value)) => {
@@ -1207,6 +1211,7 @@ impl Repeated {
 struct Tensor<'a> {
     dtype: u32,
     content: &'a [u8],
+    float8: &'a [u8],
     shape: Shape,
     numbers: [Repeated; 8],
     first_string: Option<&'a [u8]>,
@@ -1235,7 +1240,11 @@ impl<'a> Tensor<'a> {
                     }
                     self.strings += 1;
                 }
-                90 | 98 | 114 | 122 | 146 => {
+                146 => {
+                    self.float8 = wire.bytes()?;
+                    self.other_numbers |= !self.float8.is_empty();
+                }
+                90 | 98 | 114 | 122 => {
                     self.other_numbers |= !wire.bytes()?.is_empty();
                 }
                 88 | 96 => {
@@ -1340,9 +1349,18 @@ impl<'a> Tensor<'a> {
                     data.extend_from_slice(&[0, 0, bits[0], bits[1]]);
                 }
                 Cow::Owned(data)
+            } else if let Some(format) = Minifloat::of(self.dtype) {
+                Cow::Owned(widen(format, self.content))
+            } else if let Some(low) = LowBits::of(self.dtype) {
+                Cow::Owned(self.content.iter().map(|&byte| low.keep(byte)).collect())
             } else {
                 Cow::Borrowed(self.content)
             }
+        } else if let Some(format) = Minifloat::of(self.dtype) {
+            let Some(bytes) = filled(self.float8, count) else {
+                return Ok(None);
+            };
+            Cow::Owned(widen(format, &bytes))
         } else {
             let Some(data) = self.repeated_array(fields, spec, byte_count)? else {
                 return Ok(None);
@@ -1453,13 +1471,25 @@ impl<'a> Tensor<'a> {
         if self.shape.unknown_rank || self.shape.not_singleton || self.shape.rank > MAX_NUMPY_RANK {
             return None;
         }
+        if let Some(format) = Minifloat::of(self.dtype) {
+            let raw = if self.content.is_empty() {
+                self.float8
+            } else {
+                self.content
+            };
+            let &[pattern] = raw else {
+                return None;
+            };
+            let value = Number::Float(f64::from(format.value(pattern)));
+            return Some((value, Dtype::tensor(self.dtype)?));
+        }
         let (index, width) = match self.dtype {
             1 => (0, 4),
             2 => (1, 8),
             3 | 13 => (2, 4),
             4 | 12 => (2, 1),
             5 | 15 | 16 | 17 => (2, 2),
-            6 | 11 => (2, 1),
+            6 | 11 | 29..=32 => (2, 1),
             9 => (3, 8),
             10 => (4, 1),
             14 | 19 => (5, 2),
@@ -1495,6 +1525,10 @@ impl<'a> Tensor<'a> {
             19 => Number::Float(half(raw as u16)),
             22 => Number::Uint(raw as u32 as u64),
             23 => Number::Uint(raw),
+            29..=32 => number(
+                self.dtype,
+                u64::from(LowBits::of(self.dtype)?.keep(raw as u8)),
+            ),
             _ => unreachable!(),
         };
         Some((value, Dtype::tensor(self.dtype)?))
@@ -1507,14 +1541,17 @@ impl<'a> Tensor<'a> {
             1 => (5, 5, 4),
             2 => (6, 1, 8),
             3 | 13 => (7, 0, 4),
-            4 | 12 | 6 | 11 => (7, 0, 1),
+            4 | 12 | 6 | 11 | 29..=32 => (7, 0, 1),
             5 | 15 | 16 | 17 => (7, 0, 2),
             9 => (10, 0, 8),
             14 | 19 => (13, 0, 2),
             22 => (16, 0, 4),
             23 => (17, 0, 8),
+            24..=28 | 33 | 34 => (18, 2, 1),
             _ => return Ok(None),
         };
+        let narrow = Minifloat::of(self.dtype);
+        let low = LowBits::of(self.dtype);
         let elements = usize::try_from(self.shape.first)
             .ok()
             .and_then(|n| n.checked_mul(3))
@@ -1537,6 +1574,10 @@ impl<'a> Tensor<'a> {
                         continue;
                     }
                     match tag & 7 {
+                        2 if narrow.is_some() => {
+                            values.clear();
+                            values.extend(tensor.bytes()?.iter().map(|&byte| u64::from(byte)));
+                        }
                         2 => {
                             let packed = tensor.bytes()?;
                             if wire_type == 1 || wire_type == 5 {
@@ -1588,7 +1629,11 @@ impl<'a> Tensor<'a> {
                 }
             }
             if values.len() == 1 && elements != 1 {
-                let broadcast_width = if self.dtype == 14 { 4 } else { width };
+                let broadcast_width = if self.dtype == 14 || narrow.is_some() {
+                    4
+                } else {
+                    width
+                };
                 let Some(broadcast_size) = elements.checked_mul(broadcast_width) else {
                     return Ok(None);
                 };
@@ -1614,6 +1659,7 @@ impl<'a> Tensor<'a> {
                     .iter()
                     .all(|raw| (0..=u16::MAX as i32).contains(&(*raw as i32))),
                 22 => values.iter().all(|raw| *raw <= u32::MAX as u64),
+                29..=32 => values.iter().all(|&raw| fits_repeated(self.dtype, raw)),
                 _ => true,
             };
             if !fits {
@@ -1650,7 +1696,11 @@ impl<'a> Tensor<'a> {
                     19 => half(raw as u16),
                     22 => raw as u32 as f64,
                     23 => raw as f64,
-                    _ => unreachable!(),
+                    _ => match (narrow, low) {
+                        (Some(format), _) => f64::from(format.value(raw as u8)),
+                        (_, Some(low)) => f64::from(low.value(raw as u8)),
+                        _ => unreachable!(),
+                    },
                 };
             }
             buckets.push(bucket);
@@ -1795,6 +1845,9 @@ fn numeric_dtype(dtype: u32) -> Option<NumericDtype> {
         19 => (2, 2, "<f2", "float16", (13, 0)),
         22 => (4, 4, "<u4", "uint32", (16, 0)),
         23 => (8, 8, "<u8", "uint64", (17, 0)),
+        24..=28 | 33 | 34 => (4, 1, "<f4", "float32", (18, 2)),
+        29 | 31 => (1, 1, "|i1", "int8", (7, 0)),
+        30 | 32 => (1, 1, "|u1", "uint8", (7, 0)),
         _ => return None,
     };
     Some(NumericDtype {
@@ -1812,8 +1865,75 @@ fn fits_repeated(dtype: u32, raw: u64) -> bool {
         5 | 15 => i16::try_from(raw as i32).is_ok(),
         6 | 11 => i8::try_from(raw as i32).is_ok(),
         14 | 16 | 17 | 19 => u16::try_from(raw as i32).is_ok(),
-        _ => true,
+        _ => LowBits::of(dtype).is_none_or(|low| low.fits(raw as i32)),
     }
+}
+
+/// A 2- or 4-bit integer type, stored in one byte per value.
+#[derive(Clone, Copy)]
+struct LowBits {
+    bits: u32,
+    signed: bool,
+}
+
+impl LowBits {
+    fn of(dtype: u32) -> Option<Self> {
+        let (bits, signed) = match dtype {
+            29 => (4, true),
+            30 => (4, false),
+            31 => (2, true),
+            32 => (2, false),
+            _ => return None,
+        };
+        Some(Self { bits, signed })
+    }
+
+    /// Keep the low bits of a byte, sign-extended for a signed type.
+    fn keep(self, byte: u8) -> u8 {
+        let mask = (1u8 << self.bits) - 1;
+        let low = byte & mask;
+        if self.signed && low >> (self.bits - 1) != 0 {
+            low | !mask
+        } else {
+            low
+        }
+    }
+
+    /// Return the integer that the low bits of a byte hold.
+    fn value(self, byte: u8) -> i16 {
+        let kept = self.keep(byte);
+        if self.signed {
+            i16::from(kept as i8)
+        } else {
+            i16::from(kept)
+        }
+    }
+
+    /// Return whether an int_val item is in the range of the type.
+    fn fits(self, value: i32) -> bool {
+        i32::from(self.value(value as u8)) == value
+    }
+}
+
+/// Return the f32 bytes of minifloat patterns.
+fn widen(format: Minifloat, patterns: &[u8]) -> Vec<u8> {
+    patterns
+        .iter()
+        .flat_map(|&pattern| format.value(pattern).to_le_bytes())
+        .collect()
+}
+
+/// Return one pattern per value from float8_val, as make_ndarray does: all
+/// of them, or one repeated when its f32 values take at most
+/// MAX_REPEATED_TENSOR_BYTES.
+fn filled(patterns: &[u8], count: usize) -> Option<Cow<'_, [u8]>> {
+    if patterns.len() == count {
+        return Some(Cow::Borrowed(patterns));
+    }
+    if patterns.len() != 1 || count.checked_mul(4)? > MAX_REPEATED_TENSOR_BYTES {
+        return None;
+    }
+    Some(Cow::Owned(vec![patterns[0]; count]))
 }
 
 fn number(dtype: u32, raw: u64) -> Number {
@@ -1821,12 +1941,12 @@ fn number(dtype: u32, raw: u64) -> Number {
         1 => Number::Float(f32::from_bits(raw as u32) as f64),
         2 => Number::Float(f64::from_bits(raw)),
         3 | 13 => Number::Int(raw as u32 as i32 as i64),
-        4 | 12 => Number::Uint(raw as u8 as u64),
+        4 | 12 | 30 | 32 => Number::Uint(raw as u8 as u64),
         5 | 15 => Number::Int(raw as u16 as i16 as i64),
-        6 | 11 => Number::Int(raw as u8 as i8 as i64),
+        6 | 11 | 29 | 31 => Number::Int(raw as u8 as i8 as i64),
         9 => Number::Int(raw as i64),
         10 => Number::Bool(raw != 0),
-        14 => Number::Float(f32::from_bits(raw as u32) as f64),
+        14 | 24..=28 | 33 | 34 => Number::Float(f32::from_bits(raw as u32) as f64),
         16 | 17 => Number::Uint(raw as u16 as u64),
         19 => Number::Float(half(raw as u16)),
         22 => Number::Uint(raw as u32 as u64),

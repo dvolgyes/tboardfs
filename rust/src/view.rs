@@ -2287,6 +2287,7 @@ mod tests {
             (1, le(&[0.1_f32; 6], f32::to_le_bytes)),
             (DT_HALF, le(&[0x2e66_u16; 6], u16::to_le_bytes)),
             (DT_BFLOAT16, le(&[0x3dcd_u16; 6], u16::to_le_bytes)),
+            (25, vec![0x1d; 6]),
         ];
         for (dtype, data) in cases {
             let dir = content("pr_curves", dtype, &[6, 1], &data);
@@ -2299,5 +2300,296 @@ mod tests {
                 assert_eq!(found, ["0.1"], "dtype {dtype} {format}: {text}");
             }
         }
+    }
+
+    const NAN: u32 = 0x7fc0_0000;
+    const NEGATIVE_NAN: u32 = 0xffc0_0000;
+
+    fn bits(value: f32) -> u32 {
+        value.to_bits()
+    }
+
+    fn pow2(exponent: i32) -> u32 {
+        bits(2f32.powi(exponent))
+    }
+
+    type Patterns = Vec<(u8, u32)>;
+
+    fn narrow_floats() -> [(u8, &'static str, Patterns); 7] {
+        let inf = bits(f32::INFINITY);
+        [
+            (
+                24,
+                "float8_e5m2",
+                vec![
+                    (0x00, 0),
+                    (0x01, pow2(-16)),
+                    (0x3c, bits(1.0)),
+                    (0x7b, bits(57344.0)),
+                    (0x7c, inf),
+                    (0x7d, NAN),
+                    (0xfc, bits(f32::NEG_INFINITY)),
+                    (0x80, bits(-0.0)),
+                    (0xbc, bits(-1.0)),
+                ],
+            ),
+            (
+                25,
+                "float8_e4m3fn",
+                vec![
+                    (0x01, pow2(-9)),
+                    (0x08, pow2(-6)),
+                    (0x38, bits(1.0)),
+                    (0x7e, bits(448.0)),
+                    (0x7f, NAN),
+                    (0xff, NEGATIVE_NAN),
+                    (0x80, bits(-0.0)),
+                    (0xfe, bits(-448.0)),
+                ],
+            ),
+            (
+                26,
+                "float8_e4m3fnuz",
+                vec![
+                    (0x01, pow2(-10)),
+                    (0x40, bits(1.0)),
+                    (0x7f, bits(240.0)),
+                    (0x80, NEGATIVE_NAN),
+                    (0xc0, bits(-1.0)),
+                ],
+            ),
+            (
+                27,
+                "float8_e4m3b11fnuz",
+                vec![
+                    (0x01, pow2(-13)),
+                    (0x58, bits(1.0)),
+                    (0x7f, bits(30.0)),
+                    (0x80, NEGATIVE_NAN),
+                ],
+            ),
+            (
+                28,
+                "float8_e5m2fnuz",
+                vec![
+                    (0x01, pow2(-17)),
+                    (0x40, bits(1.0)),
+                    (0x7f, bits(57344.0)),
+                    (0x80, NEGATIVE_NAN),
+                ],
+            ),
+            (
+                33,
+                "float4_e2m1fn",
+                vec![
+                    (0x0, 0),
+                    (0x1, bits(0.5)),
+                    (0x2, bits(1.0)),
+                    (0x3, bits(1.5)),
+                    (0x4, bits(2.0)),
+                    (0x5, bits(3.0)),
+                    (0x6, bits(4.0)),
+                    (0x7, bits(6.0)),
+                    (0x8, bits(-0.0)),
+                    (0xf, bits(-6.0)),
+                    (0xf3, bits(1.5)),
+                ],
+            ),
+            (
+                34,
+                "float8_e8m0fnu",
+                vec![
+                    (0x00, pow2(-127)),
+                    (0x7f, bits(1.0)),
+                    (0x80, bits(2.0)),
+                    (0xfe, pow2(127)),
+                    (0xff, NAN),
+                ],
+            ),
+        ]
+    }
+
+    type LowBits = (
+        u8,
+        &'static str,
+        &'static str,
+        &'static [i64],
+        &'static [u8],
+        [i64; 2],
+    );
+
+    #[rustfmt::skip]
+    const LOW_BITS: [LowBits; 4] = [
+        (29, "int4", "|i1", &[-8, -1, 0, 7], &[0xf8, 0x0f, 0x70, 0x07], [-9, 8]),
+        (30, "uint4", "|u1", &[0, 1, 15], &[0xf0, 0x01, 0xff], [-1, 16]),
+        (31, "int2", "|i1", &[-2, -1, 0, 1], &[0xfe, 0x03, 0xfc, 0x01], [-3, 2]),
+        (32, "uint2", "|u1", &[0, 1, 3], &[0xfc, 0x01, 0x03], [-1, 4]),
+    ];
+
+    fn float8_val(data: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0x92, 0x01];
+        varint(data.len(), &mut bytes);
+        bytes.extend(data);
+        bytes
+    }
+
+    fn int_val(values: &[i64]) -> Vec<u8> {
+        let mut packed = Vec::new();
+        for &value in values {
+            varint(value as u64 as usize, &mut packed);
+        }
+        field(0x3a, &packed)
+    }
+
+    fn npy_bytes(dir: &Dir, path: &str) -> (String, Vec<u8>) {
+        let (parents, name) = path.rsplit_once('/').unwrap();
+        let mut dir = dir;
+        for parent in parents.split('/') {
+            let Some(Entry::Dir(child)) = dir.0.get(parent) else {
+                panic!("{path} has no directory {parent}");
+            };
+            dir = child;
+        }
+        let Some(Entry::File(Leaf {
+            content: Content::Npy(npy),
+            ..
+        })) = dir.0.get(name)
+        else {
+            panic!("{path} is not an NPY file");
+        };
+        let NpyBody::Bytes(body) = &npy.body else {
+            panic!("{path} does not hold decoded bytes");
+        };
+        (
+            String::from_utf8_lossy(&npy.header).into_owned(),
+            body.to_vec(),
+        )
+    }
+
+    #[test]
+    fn a_narrow_float_decodes_to_float32() {
+        for (dtype, _, cases) in narrow_floats() {
+            let patterns: Vec<u8> = cases.iter().map(|&(pattern, _)| pattern).collect();
+            let expected: Vec<u32> = cases.iter().map(|&(_, value)| value).collect();
+            let dims = [patterns.len()];
+            for body in [field(0x22, &patterns), float8_val(&patterns)] {
+                let dir = served(&value("tensors", &tensor(dtype, &dims, &body)));
+                let (header, data) = npy_bytes(&dir, "tensors/many/000001.npy");
+                let found: Vec<u32> = data
+                    .chunks_exact(4)
+                    .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                    .collect();
+                assert!(header.contains("'<f4'"), "{header}");
+                assert_eq!(found, expected, "dtype {dtype}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_float8_val_byte_fills_the_shape() {
+        let dir = served(&value("tensors", &tensor(25, &[3], &float8_val(&[0x38]))));
+        let (_, data) = npy_bytes(&dir, "tensors/many/000001.npy");
+        assert_eq!(data, 1.0f32.to_le_bytes().repeat(3));
+    }
+
+    #[test]
+    fn a_low_bit_integer_decodes_from_int_val() {
+        for (dtype, name, descr, values, _, _) in LOW_BITS {
+            let body = tensor(dtype, &[values.len()], &int_val(values));
+            let dir = served(&value("tensors", &body));
+            let (header, data) = npy_bytes(&dir, "tensors/many/000001.npy");
+            let document: serde_json::Value =
+                serde_json::from_str(&text(&dir, "tensors/many/000001.json")).unwrap();
+            assert!(header.contains(&format!("'{descr}'")), "{header}");
+            assert_eq!(data, values.iter().map(|&v| v as u8).collect::<Vec<_>>());
+            assert_eq!(
+                document,
+                serde_json::json!({"shape": [values.len()], "dtype": name, "values": values})
+            );
+        }
+    }
+
+    #[test]
+    fn a_low_bit_integer_keeps_the_low_bits_of_each_content_byte() {
+        for (dtype, _, _, values, wide, _) in LOW_BITS {
+            let dir = content("tensors", dtype, &[wide.len()], wide);
+            let (_, data) = npy_bytes(&dir, "tensors/many/000001.npy");
+            assert_eq!(data, values.iter().map(|&v| v as u8).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn a_low_bit_integer_outside_its_range_is_left_out() {
+        for (dtype, _, _, _, _, outside) in LOW_BITS {
+            for number in outside {
+                let body = tensor(dtype, &[], &int_val(&[number]));
+                let dir = served(&value("tensors", &body));
+                assert!(!exists(&dir, "tensors/many/000001.npy"), "{dtype} {number}");
+            }
+        }
+    }
+
+    #[test]
+    fn json_names_a_narrow_float_and_spells_out_specials() {
+        for (dtype, name, cases) in narrow_floats() {
+            let patterns: Vec<u8> = cases.iter().map(|&(pattern, _)| pattern).collect();
+            let dir = content("tensors", dtype, &[patterns.len()], &patterns);
+            let document = text(&dir, "tensors/many/000001.json");
+            assert!(
+                document.contains(&format!("\"dtype\":\"{name}\"")),
+                "{document}"
+            );
+            let values = values_text(&document);
+            for ((_, value), token) in cases.iter().zip(values.split(',')) {
+                let value = f32::from_bits(*value);
+                let spelled = match value {
+                    f32::INFINITY => "\"Infinity\"",
+                    f32::NEG_INFINITY => "\"-Infinity\"",
+                    _ if value.is_nan() => "\"NaN\"",
+                    _ => continue,
+                };
+                assert_eq!(token, spelled, "dtype {dtype}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_narrow_pattern_has_the_same_json_in_both_backends() {
+        let crcs = [
+            (24, 23_553_041),
+            (25, 2_256_782_462),
+            (26, 1_606_531_406),
+            (27, 3_025_749_591),
+            (28, 1_972_262_217),
+            (33, 4_268_453_081),
+            (34, 3_066_668_651),
+        ];
+        let patterns: Vec<u8> = (0..=255).collect();
+        for (dtype, crc) in crcs {
+            let dir = content("tensors", dtype, &[256], &patterns);
+            let document = text(&dir, "tensors/many/000001.json");
+            assert_eq!(
+                crc32c::crc32c(values_text(&document).as_bytes()),
+                crc,
+                "dtype {dtype}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_narrow_float_scalar_is_served() {
+        let text = scalar_text(Some(25), &[0x3a], "json");
+        assert_eq!(numbers(&text).last(), Some(&"1.25"), "{text}");
+    }
+
+    #[test]
+    fn a_narrow_float_histogram_is_served() {
+        let body = tensor(25, &[1, 3], &field(0x22, &[0x30, 0x38, 0x40]));
+        let mut live = Live::new(&frame(&summary_event(&value("histograms", &body))));
+        live.options.histograms = vec![Format::Json];
+        let document: serde_json::Value =
+            serde_json::from_str(&text(live.refresh(), "histograms/many/000001.json")).unwrap();
+        let bucket = ["bucket_left", "bucket_right", "count"].map(|key| &document[0][key]);
+        assert_eq!(bucket, [0.5, 1.0, 2.0]);
     }
 }
