@@ -64,7 +64,8 @@ impl FromStr for Formats {
 
 #[derive(Parser)]
 #[command(
-    version,
+    name = "tboardfs",
+    version = concat!(env!("CARGO_PKG_VERSION"), " (rust backend)"),
     about = "Mount a read-only snapshot of TensorBoard logs (Linux)"
 )]
 struct Args {
@@ -314,7 +315,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     use super::{Args, LogLevel};
 
@@ -368,5 +369,12 @@ mod tests {
         assert_eq!(args.cache_size_mb, Some(0));
         assert!(args.quiet);
         assert!(matches!(args.loglevel, LogLevel::Warning));
+    }
+
+    #[test]
+    fn version_names_the_command_and_the_backend() {
+        let version = Args::command().render_version();
+        let expected = format!("tboardfs {} (rust backend)\n", env!("CARGO_PKG_VERSION"));
+        assert_eq!(version, expected);
     }
 }

@@ -38,9 +38,15 @@ done
 uv pip install --quiet --python "$work/pure/bin/python" "$pure"
 uv pip install --quiet --python "$work/platform/bin/python" "$platform"
 
+expect() {
+	local got
+	got=$("${@:2}") || fail "${*:2} fails"
+	[[ $got == "$1" ]] || fail "${*:2} prints '$got', not '$1'"
+}
+expect "tboardfs $version (python backend)" "$work/pure/bin/tboardfs" --version
+expect "tboardfs $version (rust backend)" "$work/platform/bin/tboardfs" --version
+expect "tboardfs $version (python backend)" "$work/platform/bin/tboardfs" --backend python --version
 "$work/pure/bin/tboardfs" --help | grep -qF "$help" || fail "the pure wheel does not run the Python mount"
-"$work/platform/bin/tboardfs" --version | grep -q '^tboardfs-rust ' ||
-	fail "the platform wheel does not run the Rust mount"
 "$work/platform/bin/tboardfs" --backend python --help | grep -qF "$help" ||
 	fail "--backend python does not run the Python mount"
 if "$work/pure/bin/tboardfs" --backend rust --help >/dev/null 2>&1; then

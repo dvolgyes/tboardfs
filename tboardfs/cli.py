@@ -1,6 +1,7 @@
 import math
 import os
 import sys
+from importlib.metadata import version
 from pathlib import Path
 from typing import cast
 
@@ -107,6 +108,12 @@ from tboardfs.stdlib_logging import StdlibToLoguru
     default="auto",
     show_default=True,
     help="Mount implementation; auto uses rust when the installed wheel bundles it.",
+)
+@click.version_option(
+    version("tboardfs"),
+    "-V",
+    "--version",
+    message="tboardfs %(version)s (python backend)",
 )
 def main(
     **params: object,

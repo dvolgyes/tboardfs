@@ -69,9 +69,11 @@ Use `uv build` to build the pure Python wheel and source distribution without a 
 script needs Rust 1.85 or later, and its default output directory is `dist`. `scripts/check_wheels.sh DIST` installs the
 built wheels and checks them.
 
-To release, set the new version in `pyproject.toml`, commit it, and push a tag with the same name, for example `0.4.4`.
-The release workflow then tests and builds the sdist and both wheels, publishes them to PyPI, and attaches them to a
-GitHub release.
+To release, run `scripts/bump_version.sh [VERSION]`, then push the commit and the tag that it prints. Without `VERSION`,
+the script increments the last number, for example from `0.4.3` to `0.4.4`. It sets the version of the Python package
+and of the Rust crate, commits the change, and tags it. `tboardfs --version` shows the version and the backend, for
+example `tboardfs 0.4.4 (rust backend)`. The release workflow then tests and builds the sdist and both wheels, publishes
+them to PyPI, and attaches them to a GitHub release.
 
 ## Experimental Rust Mount
 
