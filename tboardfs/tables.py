@@ -58,6 +58,7 @@ class _TableExport:
     def render(series: dict[str, np.ndarray], fmt: str) -> bytes:
         """Render a scalar or histogram table in a requested file format."""
         fmt = fmt.lower()
+        series = _TableExport.narrow_digits(series, fmt)
         series = _TableExport.fill_missing_values(series)
         if fmt == "json":
             return _TableExport.json(series)
@@ -76,6 +77,29 @@ class _TableExport:
             "tboardfs.table_csv"
         ).render
         return render(series, separators[fmt])
+
+    @staticmethod
+    def narrow_digits(series: dict[str, np.ndarray], fmt: str) -> dict[str, np.ndarray]:
+        """Drop the narrow mark of scalar rows, and give text their own digits.
+
+        A row of a narrow float source, such as bfloat16, holds its exact
+        value in a wider column. In text, the value becomes the shortest
+        decimal of its source format, in the type of the column, so that it
+        prints with those digits. NPZ keeps the exact values.
+        """
+        narrow = series.get("_narrow")
+        if narrow is None:
+            return series
+        series = {name: values for name, values in series.items() if name != "_narrow"}
+        if fmt == "npz" or not narrow.any():
+            return series
+        values = series["value"].copy()
+        for code in np.unique(narrow[narrow != 0]).tolist():
+            rows = narrow == code
+            digits = shortest(values[rows].astype(np.float32), narrow=code)
+            values[rows] = digits.astype(values.dtype)
+        series["value"] = values
+        return series
 
     @staticmethod
     def number_text(series: dict[str, np.ndarray], sep: str) -> bytes | None:
@@ -303,6 +327,7 @@ class _ScalarRows:
     wall_time: list[float] = field(default_factory=list)
     relative_time: list[float] = field(default_factory=list)
     value: list[Any] = field(default_factory=list)
+    narrow: list[int] = field(default_factory=list)
     dtype: np.dtype | None = None
 
     def arrays(self) -> dict[str, np.ndarray]:
@@ -314,6 +339,7 @@ class _ScalarRows:
             "wall_time": np.asarray(self.wall_time, dtype=np.float64),
             "relative_time": np.asarray(self.relative_time, dtype=np.float64),
             "value": np.asarray(self.value, dtype=self.dtype),
+            "_narrow": np.asarray(self.narrow, dtype=np.uint8),
         }
 
 

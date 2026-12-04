@@ -9,6 +9,7 @@ import numpy as np
 
 from tboardfs.constants import DT_STRING, DT_UINT8, LARGE_TENSOR_THRESHOLD, PLUGIN_TAB
 from tboardfs.data_formats import _Mesh, data_extension
+from tboardfs.float_text import NARROW
 from tboardfs.media_containers import media_extension
 from tboardfs.model import Scalar
 from tboardfs.native_files import _Framing, native_extension
@@ -124,7 +125,9 @@ class _Classifier:
         array = tensor_to_array(tensor)
         if array is None or array.size != 1 or array.dtype.kind not in "biuf":
             return None
-        return Scalar(array.item(), array.dtype)
+        dtype = tensor.get("dtype")
+        narrow = dtype if dtype in NARROW else 0
+        return Scalar(array.item(), array.dtype, narrow)
 
     @staticmethod
     def common_scalar(tensor: dict[str, Any]) -> Scalar | None:

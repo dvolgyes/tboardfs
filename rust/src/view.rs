@@ -1093,12 +1093,18 @@ fn index_shard(
                                 }
                             }
                         }
-                        Item::Scalar { tag, value, dtype } if supported_tag(tag) => {
+                        Item::Scalar {
+                            tag,
+                            value,
+                            dtype,
+                            narrow,
+                        } if supported_tag(tag) => {
                             let row = Row {
                                 step,
                                 time,
                                 relative: time - first.unwrap_or(f64::NAN),
                                 value,
+                                narrow,
                             };
                             if let Some(rows) = index.scalars.get_mut(tag) {
                                 rows.push(row, dtype, shard_id);
@@ -2279,12 +2285,59 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_scalar_keeps_its_digits_beside_another_type() {
+        let cases = [
+            (
+                DT_BFLOAT16,
+                0x3dcd_u16.to_le_bytes().to_vec(),
+                1,
+                0.2_f32.to_le_bytes().to_vec(),
+            ),
+            (25, vec![0x1d], 2, 0.2_f64.to_le_bytes().to_vec()),
+        ];
+        for (narrow, raw, dtype, data) in cases {
+            let first = summary_event(&value("scalars", &tensor(narrow, &[], &field(0x22, &raw))));
+            let mut second =
+                summary_event(&value("scalars", &tensor(dtype, &[], &field(0x22, &data))));
+            second[1..9].copy_from_slice(&2.0_f64.to_le_bytes());
+            second[10] = 2;
+            for files in [1, 2] {
+                let mut live = if files == 1 {
+                    Live::new(&[frame(&first), frame(&second)].concat())
+                } else {
+                    Live::new(&frame(&first))
+                };
+                if files == 2 {
+                    let path = live.temp.0.join("run").join("events.out.tfevents.2.host");
+                    fs::write(path, frame(&second)).unwrap();
+                }
+                let dir = live.refresh();
+                let json = text(dir, "scalars/many.json");
+                let values: Vec<&str> = json
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("\"value\": "))
+                    .collect();
+                assert_eq!(values, ["0.1", "0.2"], "dtype {narrow} files {files}");
+                let tsv = text(dir, "scalars/many.tsv");
+                let values: Vec<&str> = tsv
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.rsplit('\t').next())
+                    .collect();
+                assert_eq!(values, ["0.1", "0.2"], "dtype {narrow} files {files}");
+            }
+        }
+    }
+
+    #[test]
     fn a_scalar_has_the_digits_of_its_type() {
         let cases = [
             (None, 0.1_f32.to_le_bytes().to_vec()),
             (Some(1), 0.1_f32.to_le_bytes().to_vec()),
             (Some(2), 0.1_f64.to_le_bytes().to_vec()),
             (Some(DT_HALF), 0x2e66_u16.to_le_bytes().to_vec()),
+            (Some(DT_BFLOAT16), 0x3dcd_u16.to_le_bytes().to_vec()),
+            (Some(25), vec![0x1d]),
         ];
         for (dtype, data) in cases {
             for format in ["tsv", "json"] {
@@ -2296,13 +2349,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "bfloat16 scalars")]
-    fn a_bfloat16_scalar_has_float32_digits() {
-        let text = scalar_text(Some(DT_BFLOAT16), &0x3dcd_u16.to_le_bytes(), "json");
-        assert_eq!(numbers(&text).last(), Some(&"0.1"), "bfloat16 scalars");
     }
 
     #[test]
@@ -2603,7 +2649,7 @@ mod tests {
     #[test]
     fn a_narrow_float_scalar_is_served() {
         let text = scalar_text(Some(25), &[0x3a], "json");
-        assert_eq!(numbers(&text).last(), Some(&"1.25"), "{text}");
+        assert_eq!(numbers(&text).last(), Some(&"1.2"), "{text}");
     }
 
     #[test]

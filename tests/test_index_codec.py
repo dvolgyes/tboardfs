@@ -40,6 +40,7 @@ def _table(*, histogram: bool = False) -> dict[str, np.ndarray]:
         )
     else:
         columns["value"] = np.array([2**63 + 1], dtype=np.uint64)
+        columns["_narrow"] = np.array([0], dtype=np.uint8)
     return columns
 
 
@@ -216,6 +217,23 @@ def test_refuses_object_array(indexed: tuple[EventFileCache, bytes]) -> None:
     cache.scalars["value"]["value"] = np.array([object()], dtype=object)
     with pytest.raises(ValueError, match="dtype"):
         IndexCodec.encode(cache)
+
+
+def test_rejects_an_unknown_narrow_float_type(
+    indexed: tuple[EventFileCache, bytes],
+) -> None:
+    cache, _ = indexed
+    cache.scalars["value"]["_narrow"] = np.array([1], dtype=np.uint8)
+    body = IndexCodec.encode(cache)
+    path = cache.source_path
+    with path.open("rb") as handle, pytest.raises(ValueError, match="narrow"):
+        IndexCodec.decode(
+            body,
+            path,
+            os.fstat(handle.fileno()),
+            handle,
+            cache.progress.initial_metadata,
+        )
 
 
 def test_rejects_overlapping_tensor_extents(

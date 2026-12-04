@@ -190,23 +190,12 @@ SCALARS = {
     "float64": (2, np.array([0.1], "<f8")),
     "float16": (DT_HALF, np.array([0x2E66], "<u2")),
     "bfloat16": (DT_BFLOAT16, np.array([0x3DCD], "<u2")),
+    "float8_e4m3fn": (DT_FLOAT8_E4M3FN, np.array([0x1D], "u1")),
 }
 
 
 @pytest.mark.parametrize("fmt", ["tsv", "json"])
-@pytest.mark.parametrize(
-    "name",
-    [
-        *(name for name in SCALARS if name != "bfloat16"),
-        pytest.param(
-            "bfloat16",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="scalar series store bfloat16 as float32 with no type mark",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("name", SCALARS)
 def test_a_scalar_has_the_digits_of_its_type(
     tmp_path: Path, name: str, fmt: str
 ) -> None:
@@ -245,6 +234,48 @@ def test_an_int8_shard_takes_the_float_type_of_another_shard(
 
     values = re.findall(r'"value": ([^,\n]+)', rows)
     assert values == text
+
+
+@pytest.mark.parametrize(
+    ("narrow", "other", "dtype"),
+    [
+        ((DT_BFLOAT16, np.array(0x3DCD, "<u2")), (1, np.array(0.2, "<f4")), "f4"),
+        ((DT_FLOAT8_E4M3FN, np.array(0x1D, "u1")), (2, np.array(0.2, "<f8")), "f8"),
+    ],
+)
+@pytest.mark.parametrize("files", [1, 2])
+def test_a_narrow_scalar_keeps_its_digits_beside_another_type(
+    tmp_path: Path,
+    narrow: tuple[int, np.ndarray],
+    other: tuple[int, np.ndarray],
+    dtype: str,
+    files: int,
+) -> None:
+    frames = []
+    for step, (kind, raw) in enumerate([narrow, other]):
+        event, tensor = _tensor("scalars", kind, [])
+        event.step = event.wall_time = step + 1
+        tensor.tensor_content = raw.tobytes()
+        frames.append(_frame(event.SerializeToString()))
+    groups = [b"".join(frames)] if files == 1 else frames
+    for index, data in enumerate(groups):
+        (tmp_path / f"events.out.tfevents.{index + 1}.host").write_bytes(data)
+    fs = TensorBoardFS(
+        tmp_path,
+        refresh_age_seconds=0,
+        source_check_seconds=0,
+        scalar_formats="json,tsv,npz",
+    )
+
+    rows = _read(fs, "/scalars/many.json").decode()
+    tsv = _read(fs, "/scalars/many.tsv").decode()
+    archive = np.load(io.BytesIO(_read(fs, "/scalars/many.npz")))
+
+    assert re.findall(r'"value": ([^,\n]+)', rows) == ["0.1", "0.2"]
+    assert [line.rsplit("\t", 1)[1] for line in tsv.splitlines()[1:]] == ["0.1", "0.2"]
+    exact = 0.10009765625 if narrow[0] == DT_BFLOAT16 else 0.1015625
+    assert archive.files == ["epoch", "step", "wall_time", "relative_time", "value"]
+    assert archive["value"].tolist() == np.array([exact, 0.2], dtype).tolist()
 
 
 @pytest.mark.parametrize(

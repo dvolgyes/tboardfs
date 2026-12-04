@@ -5,8 +5,10 @@ from types import MappingProxyType
 
 import numpy as np
 
+from tboardfs.float_text import NARROW
 from tboardfs.index_wire import _IndexReader, _IndexWriter
 
+_NARROW_CODES = np.array([0, *sorted(NARROW)], np.uint8)
 _COMMON = MappingProxyType(
     {
         "_inherits_epoch": "b1",
@@ -15,7 +17,7 @@ _COMMON = MappingProxyType(
         "relative_time": "f8",
     }
 )
-_SCALAR = MappingProxyType({**_COMMON, "step": "i8", "value": None})
+_SCALAR = MappingProxyType({**_COMMON, "step": "i8", "value": None, "_narrow": "u1"})
 _HISTOGRAM = MappingProxyType(
     {
         **_COMMON,
@@ -154,5 +156,8 @@ class TableSection:
             if not isinstance(tag, str) or tag in tables or type(mtime) is not float:
                 raise ValueError("invalid index table tag or time")
             tables[tag] = TableSection._read_columns(reader, schema, max_rows)
+            narrow = tables[tag].get("_narrow")
+            if narrow is not None and not np.isin(narrow, _NARROW_CODES).all():
+                raise ValueError("invalid index narrow float type")
             mtimes[tag] = mtime
         return tables, mtimes

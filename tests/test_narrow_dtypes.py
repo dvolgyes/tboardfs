@@ -235,7 +235,7 @@ def test_a_narrow_float_scalar_is_served(tmp_path: Path) -> None:
 
     rows = json.loads(_read(fs, "/scalars/many.json"))
 
-    assert rows[-1]["value"] == 1.25
+    assert rows[-1]["value"] == 1.2
 
 
 def test_a_narrow_float_histogram_is_served(tmp_path: Path) -> None:

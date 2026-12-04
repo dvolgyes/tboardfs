@@ -20,6 +20,8 @@ pub(crate) struct Row {
     pub time: f64,
     pub relative: f64,
     pub value: Number,
+    /// TensorProto dtype of a narrow float source, such as bfloat16, or 0.
+    pub narrow: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -230,6 +232,15 @@ fn as_f32(value: Number) -> f32 {
     }
 }
 
+/// Return the value of a row for text: a narrow float source gives the
+/// shortest decimal of its own format.
+fn text_value(row: &Row) -> Number {
+    match (row.value, Precision::narrow(u32::from(row.narrow))) {
+        (Number::Float(n), Some(precision)) => Number::Float(shortest(n, precision)),
+        (value, _) => value,
+    }
+}
+
 fn cell(row: &Row, epoch: &impl Fn(&Row) -> Option<i64>, column: usize) -> Number {
     match column {
         0 => Number::Float(epoch(row).map_or(f64::NAN, |n| n as f64)),
@@ -294,14 +305,13 @@ fn render_ordered<'a>(
             rows,
             row_count,
             |row, column| {
-                let value = cell(row, &epoch, column);
                 Cell::Real(if column == 4 {
-                    match dtype.cast(value) {
+                    match dtype.cast(text_value(row)) {
                         Number::Float(n) => Number::Float(shortest(n, dtype.precision())),
                         value => value,
                     }
                 } else {
-                    value
+                    cell(row, &epoch, column)
                 })
             },
         ),
@@ -331,11 +341,10 @@ fn render_text<'a>(
             if column > 0 {
                 out.push(sep);
             }
-            let value = cell(row, epoch, column);
             let value = if column == 4 {
-                dtype.cast(value)
+                dtype.cast(text_value(row))
             } else {
-                value
+                cell(row, epoch, column)
             };
             match value {
                 Number::Int(n) => write!(out, "{n}")?,
@@ -482,6 +491,7 @@ mod tests {
             time: 1.0,
             relative: 0.0,
             value: Number::Float(0.1),
+            narrow: 0,
         };
         let text = |row, dtype, format| {
             String::from_utf8(render(&[row], dtype, |_| None, format).unwrap()).unwrap()
@@ -508,6 +518,7 @@ mod tests {
             time: 1.0,
             relative: 0.25,
             value: Number::Uint(u64::MAX),
+            narrow: 0,
         };
         let bytes = render(&[row], Dtype::U64, |_| None, Format::Npz).unwrap();
         let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
@@ -535,6 +546,29 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_row_has_short_text_and_an_exact_npz_value() {
+        let rows = [(0.100_097_656_25, 14), (f64::from(0.2_f32), 0)].map(|(value, narrow)| Row {
+            step: 1,
+            time: 1.0,
+            relative: 0.0,
+            value: Number::Float(value),
+            narrow,
+        });
+        let tsv = render(&rows, Dtype::F32, |_| None, Format::Tsv).unwrap();
+        assert!(tsv.ends_with(b"\t0.1\nnan\t1\t1.0\t0.0\t0.2\n"));
+        let bytes = render(&rows, Dtype::F32, |_| None, Format::Npz).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut bytes = Vec::new();
+        archive
+            .by_name("value.npy")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let values: Vec<f32> = npyz::NpyFile::new(&bytes[..]).unwrap().into_vec().unwrap();
+        assert_eq!(values, [f32::from_bits(0x3dcd_0000), 0.2]);
+    }
+
+    #[test]
     fn disjoint_scalar_slices_preserve_order_and_export_epoch() {
         let rows = [
             Row {
@@ -542,24 +576,28 @@ mod tests {
                 time: 1.0,
                 relative: 0.0,
                 value: Number::Float(9.0),
+                narrow: 0,
             },
             Row {
                 step: 9_007_199_254_740_993,
                 time: 2.5,
                 relative: 0.25,
                 value: Number::Float(0.1),
+                narrow: 0,
             },
             Row {
                 step: 2,
                 time: 3.0,
                 relative: 0.5,
                 value: Number::Float(8.0),
+                narrow: 0,
             },
             Row {
                 step: i64::MAX,
                 time: 4.5,
                 relative: 0.75,
                 value: Number::Float(2.5),
+                narrow: 0,
             },
         ];
         let spans = [3..4, 1..2];
@@ -586,6 +624,7 @@ mod tests {
             time: 1.0,
             relative: 0.0,
             value: Number::Int(1),
+            narrow: 0,
         }];
         let spans = [];
         assert_eq!(

@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 
 use super::{Control, Event, GraphKind, Item, Media, MetadataHint, MetadataHints, Number};
+use crate::float_text::Precision;
 use crate::scalar::Dtype;
+
 const EVENT: u8 = 1;
 const MAX_ITEMS: usize = 65_536;
 
@@ -28,7 +30,12 @@ pub(crate) fn encode(data: &[u8], event: &Event<'_>, out: &mut Vec<u8>) {
     }
     for item in &event.items {
         match item {
-            Item::Scalar { tag, value, dtype } => {
+            Item::Scalar {
+                tag,
+                value,
+                dtype,
+                narrow,
+            } => {
                 w.u8(1);
                 if !w.text(data, tag) {
                     w.out.clear();
@@ -53,6 +60,7 @@ pub(crate) fn encode(data: &[u8], event: &Event<'_>, out: &mut Vec<u8>) {
                     }
                 }
                 w.u8(dtype_id(*dtype));
+                w.u8(*narrow);
             }
             Item::Media {
                 kind,
@@ -211,7 +219,16 @@ pub(crate) fn decode<'a>(data: &'a [u8], cached: &[u8]) -> Option<Event<'a>> {
                     _ => return None,
                 };
                 let dtype = dtype(r.u8()?)?;
-                Item::Scalar { tag, value, dtype }
+                let narrow = r.u8()?;
+                if narrow != 0 && Precision::narrow(u32::from(narrow)).is_none() {
+                    return None;
+                }
+                Item::Scalar {
+                    tag,
+                    value,
+                    dtype,
+                    narrow,
+                }
             }
             2 => {
                 let tag = r.text(data)?;
@@ -539,11 +556,13 @@ mod tests {
                     tag: scalar_tag,
                     value: Number::Float(f64::from_bits(0xfff8_0000_0000_9876)),
                     dtype: Dtype::F64,
+                    narrow: 14,
                 },
                 Item::Scalar {
                     tag: scalar_tag,
                     value: Number::Uint(u64::MAX),
                     dtype: Dtype::U64,
+                    narrow: 0,
                 },
                 Item::Media {
                     kind: Media::Embedded { packed_float: true },
@@ -596,7 +615,7 @@ mod tests {
         );
         assert!(decoded.has_values);
         assert!(
-            matches!(&decoded.items[0], Item::Scalar { value: Number::Float(v), .. } if v.to_bits() == 0xfff8_0000_0000_9876)
+            matches!(&decoded.items[0], Item::Scalar { value: Number::Float(v), narrow: 14, .. } if v.to_bits() == 0xfff8_0000_0000_9876)
         );
         assert!(matches!(
             &decoded.items[1],
@@ -635,6 +654,31 @@ mod tests {
         assert!(decode(b"", &[0, 0]).is_none());
         assert!(decode(b"", &[0xff]).is_none());
         assert!(decode(b"", &[]).is_none());
+    }
+
+    #[test]
+    fn an_unknown_narrow_float_type_is_a_fallback() {
+        let frame = b"tag";
+        let encoded = |narrow| {
+            let event = Event {
+                step: 0,
+                wall_time: 0.0,
+                control: None,
+                items: vec![Item::Scalar {
+                    tag: std::str::from_utf8(frame).unwrap(),
+                    value: Number::Float(0.5),
+                    dtype: Dtype::F32,
+                    narrow,
+                }],
+                has_values: true,
+                metadata: MetadataHints::default(),
+            };
+            let mut encoded = Vec::new();
+            encode(frame, &event, &mut encoded);
+            encoded
+        };
+        assert!(decode(frame, &encoded(25)).is_some());
+        assert!(decode(frame, &encoded(1)).is_none());
     }
 
     #[test]

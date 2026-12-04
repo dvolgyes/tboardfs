@@ -14,6 +14,17 @@ pub(crate) enum Precision {
     Mini(Minifloat),
 }
 
+impl Precision {
+    /// Return the format of a TensorProto dtype id whose values come as f32,
+    /// such as bfloat16 or a minifloat.
+    pub(crate) fn narrow(dtype: u32) -> Option<Self> {
+        match dtype {
+            14 => Some(Self::Brain),
+            dtype => Minifloat::of(dtype).map(Self::Mini),
+        }
+    }
+}
+
 /// The values that a minifloat keeps at the top or bottom of its patterns.
 ///
 /// `Ieee` has infinities and NaNs at the largest exponent, `Fn` has one NaN

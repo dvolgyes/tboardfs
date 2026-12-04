@@ -5,9 +5,10 @@ import math
 import numpy as np
 
 from tboardfs.decimals import near
-from tboardfs.minifloat import Minifloat
+from tboardfs.minifloat import MINIFLOATS, Minifloat
 
 BFLOAT16 = 14
+NARROW = frozenset({BFLOAT16, *MINIFLOATS})
 _BFLOAT16_DIGITS = 4
 
 

@@ -49,6 +49,8 @@ pub(crate) enum Item<'a> {
         tag: &'a str,
         value: Number,
         dtype: Dtype,
+        /// TensorProto dtype of a narrow float source, such as bfloat16, or 0.
+        narrow: u8,
     },
     Media {
         kind: Media,
@@ -790,15 +792,18 @@ fn value<'a>(
     } = explicit.or(bound).unwrap_or_default();
     if plugin.eq_ignore_ascii_case("hparams") || plugin.eq_ignore_ascii_case("hparams_keras") {
         let scalar = match active {
-            Value::Scalar(value) => Some((value, Dtype::F32)),
-            Value::Tensor => tensor.scalar(),
+            Value::Scalar(value) => Some((value, Dtype::F32, 0)),
+            Value::Tensor => tensor
+                .scalar()
+                .map(|(value, dtype)| (value, dtype, tensor.narrow())),
             _ => None,
         };
-        if let Some((value, dtype)) = scalar {
+        if let Some((value, dtype, narrow)) = scalar {
             items.push(Item::Scalar {
                 tag: name,
                 value,
                 dtype,
+                narrow,
             });
         }
         items.push(Item::Hparams(match explicit {
@@ -814,6 +819,7 @@ fn value<'a>(
             tag: name,
             value,
             dtype,
+            narrow: tensor.narrow(),
         });
     }
     if plugin.eq_ignore_ascii_case("custom_scalars") {
@@ -849,6 +855,7 @@ fn value<'a>(
                 tag: name,
                 value,
                 dtype: Dtype::F32,
+                narrow: 0,
             });
         }
         Value::Image(Some(data)) | Value::Audio(Some(data)) if !data.is_empty() => {
@@ -1467,6 +1474,10 @@ impl<'a> Tensor<'a> {
         Ok(Some(data))
     }
 
+    fn narrow(&self) -> u8 {
+        Precision::narrow(self.dtype).map_or(0, |_| self.dtype as u8)
+    }
+
     fn scalar(&self) -> Option<(Number, Dtype)> {
         if self.shape.unknown_rank || self.shape.not_singleton || self.shape.rank > MAX_NUMPY_RANK {
             return None;
@@ -2023,6 +2034,7 @@ mod tests {
                 tag,
                 value: Number::Float(number),
                 dtype: Dtype::F32,
+                narrow: 0,
             } => {
                 assert_eq!(tag, "loss");
                 assert_eq!(number, 1.25);
@@ -2274,7 +2286,8 @@ mod tests {
             Item::Scalar {
                 tag: "opaque",
                 value: Number::Float(5.0),
-                dtype: Dtype::F32
+                dtype: Dtype::F32,
+                narrow: 0
             }
         )));
         let json = event

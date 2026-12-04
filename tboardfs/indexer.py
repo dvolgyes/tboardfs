@@ -649,6 +649,7 @@ class _EventIndexer:
                 scalar.dtype,
                 epoch,
                 (step, wall_time, relative_time),
+                narrow=scalar.narrow,
             )
             if _Classifier.plugin_name(value) == "scalars":
                 return epoch
@@ -679,6 +680,8 @@ class _EventIndexer:
         dtype: np.dtype,
         epoch: object,
         timing: tuple[int, float, float],
+        *,
+        narrow: int = 0,
     ) -> object:
         """Append a decoded scalar to its tag's columns."""
         step, wall_time, relative_time = timing
@@ -699,6 +702,7 @@ class _EventIndexer:
         rows.wall_time.append(wall_time)
         rows.relative_time.append(relative_time)
         rows.value.append(value)
+        rows.narrow.append(narrow)
         if rows.dtype is None:
             rows.dtype = dtype
         elif (

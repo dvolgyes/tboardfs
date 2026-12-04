@@ -113,6 +113,7 @@ class _Tables:
             dest.wall_time.extend(rows.wall_time)
             dest.relative_time.extend(rows.relative_time)
             dest.value.extend(rows.value)
+            dest.narrow.extend(rows.narrow)
 
     @staticmethod
     def merge_histograms(state: _ParseState, segment: Segment) -> None:
