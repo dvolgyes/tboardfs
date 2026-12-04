@@ -23,6 +23,7 @@ from tboardfs.constants import (
     DEFAULT_SOURCE_CHECK_SECONDS,
     LOG_FORMAT,
 )
+from tboardfs.launch import BACKENDS
 from tboardfs.mount_binding import MountBinding
 from tboardfs.mount_index import _DEFAULT_DISK_INDEX_SIZE_MB
 from tboardfs.mounted import MountedTensorBoardFS
@@ -100,10 +101,22 @@ from tboardfs.stdlib_logging import StdlibToLoguru
 @click.option("--logfile", type=click.Path(dir_okay=False))
 @click.option("-q", "--quiet", is_flag=True, help="Hide the disk index recommendation.")
 @LOGLEVEL
+@click.option(
+    "--backend",
+    type=click.Choice(BACKENDS, case_sensitive=False),
+    default="auto",
+    show_default=True,
+    help="Mount implementation; auto uses rust when the installed wheel bundles it.",
+)
 def main(
     **params: object,
 ) -> None:
     """Mount TensorBoard logs as a read-only virtual filesystem."""
+    if params["backend"] == "rust":
+        raise click.BadParameter(
+            "the Python mount cannot run the Rust backend; use the tboardfs command",
+            param_hint="--backend",
+        )
     source_path = Path(cast(str, params["source"])).resolve()
     mountpoint_path = Path(cast(str, params["mountpoint"])).resolve()
     if mountpoint_path.is_relative_to(source_path):

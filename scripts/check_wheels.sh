@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: scripts/check_wheels.sh DIST
-# Checks the artifacts of scripts/build_wheels.sh: contents, engine choice, and one Rust mount.
+# Checks the artifacts of scripts/build_wheels.sh: contents, backend choice, and one Rust mount.
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
@@ -41,8 +41,11 @@ uv pip install --quiet --python "$work/platform/bin/python" "$platform"
 "$work/pure/bin/tboardfs" --help | grep -qF "$help" || fail "the pure wheel does not run the Python mount"
 "$work/platform/bin/tboardfs" --version | grep -q '^tboardfs-rust ' ||
 	fail "the platform wheel does not run the Rust mount"
-TBOARDFS_ENGINE=python "$work/platform/bin/tboardfs" --help | grep -qF "$help" ||
-	fail "TBOARDFS_ENGINE=python does not run the Python mount"
+"$work/platform/bin/tboardfs" --backend python --help | grep -qF "$help" ||
+	fail "--backend python does not run the Python mount"
+if "$work/pure/bin/tboardfs" --backend rust --help >/dev/null 2>&1; then
+	fail "--backend rust succeeds without the Rust mount"
+fi
 
 mkdir "$work/mnt"
 "$work/platform/bin/tboardfs" -q "$root/tests/data/producer-cases" "$work/mnt"

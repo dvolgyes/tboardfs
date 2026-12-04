@@ -31,7 +31,8 @@ use std::process::ExitCode;
 use std::str::FromStr;
 use std::time::Duration;
 
-use clap::{Parser, ValueEnum};
+use clap::error::ErrorKind;
+use clap::{CommandFactory, Parser, ValueEnum};
 
 use crate::detach::Detached;
 use crate::logging::LogLevel;
@@ -162,6 +163,22 @@ struct Args {
     quiet: bool,
     #[arg(long, value_enum, ignore_case = true, default_value_t = LogLevel::Info)]
     loglevel: LogLevel,
+    #[arg(
+        long,
+        value_enum,
+        ignore_case = true,
+        default_value_t = Backend::Auto,
+        help = "Mount implementation; auto uses rust when the installed wheel bundles it"
+    )]
+    backend: Backend,
+}
+
+/// The mounts that the tboardfs command can run; this binary is the Rust one.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Backend {
+    Auto,
+    Python,
+    Rust,
 }
 
 #[derive(Clone)]
@@ -258,6 +275,14 @@ fn run(args: Args, ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.backend == Backend::Python {
+        Args::command()
+            .error(
+                ErrorKind::InvalidValue,
+                "the Rust mount cannot run the Python backend; use the tboardfs command",
+            )
+            .exit();
+    }
     if let Err(err) = logging::init(args.loglevel, args.logfile.as_deref(), args.foreground) {
         eprintln!("tboardfs-rust: {err}");
         return ExitCode::FAILURE;
