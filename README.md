@@ -163,8 +163,8 @@ The static executable still needs kernel FUSE support and `fusermount3`.
 - The mount resumes an append after validating the last complete frame. An incomplete tail does not hide the validated
   prefix. A corrupt frame, or a record that is not a valid Event protobuf, stops that shard at the last valid record.
   The mount then serves the valid prefix, and `WARNING.txt` gives the file, the count of valid bytes, and the reason. A
-  later write that repairs the data removes the warning. A valid Event that exceeds a decoding limit is skipped with a
-  log message and does not stop the shard.
+  later write that repairs the data removes the warning. Both backends accept records up to 1 GiB; a larger record
+  length is corruption.
 - Use source and mount paths whose parent directories cannot be changed by untrusted users.
 - The prototype requires Linux 5.6 or later and does not provide `tboardfs-file`.
 

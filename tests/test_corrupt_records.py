@@ -127,21 +127,6 @@ def test_zero_filled_region_stops_the_scan_with_a_warning(tmp_path: Path) -> Non
     assert _warning(fs) == _expected(44, "length checksum mismatch")
 
 
-def test_record_over_the_value_budget_is_skipped_without_a_warning(
-    tmp_path: Path,
-) -> None:
-    event = compat_pb2.Event(step=2, wall_time=2.0)
-    for _ in range(65_537):
-        event.summary.value.add()
-    fs = _mount(
-        tmp_path,
-        _scalar("before", 1) + _frame(event.SerializeToString()) + _scalar("after", 3),
-    )
-
-    assert _tags(fs) == {"before", "after"}
-    assert _warning(fs) is None
-
-
 def test_repaired_region_removes_the_warning(tmp_path: Path) -> None:
     before = _scalar("before", 1)
     middle = _scalar("middle", 2)

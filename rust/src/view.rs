@@ -1747,21 +1747,130 @@ mod tests {
         assert_eq!(warning(&dir), Some(expected(44, "length checksum mismatch")));
     }
 
-    #[test]
-    fn record_over_the_value_budget_is_skipped_without_a_warning() {
-        let mut summary = Vec::new();
-        for _ in 0..65_537 {
-            summary.extend([0x0a, 0x00]);
+    const COUNT: usize = 65_537;
+
+    fn field(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![tag];
+        varint(body.len(), &mut bytes);
+        bytes.extend(body);
+        bytes
+    }
+
+    fn summary_event(values: &[u8]) -> Vec<u8> {
+        let mut event = vec![0x09, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0x10, 0x01];
+        event.extend(field(0x2a, values));
+        event
+    }
+
+    fn value(plugin: &str, body: &[u8]) -> Vec<u8> {
+        let mut value = field(0x0a, b"many");
+        value.extend(field(0x4a, &field(0x0a, &field(0x0a, plugin.as_bytes()))));
+        value.extend(body);
+        field(0x0a, &value)
+    }
+
+    fn tensor(dtype: u8, dims: &[usize], body: &[u8]) -> Vec<u8> {
+        let mut shape = Vec::new();
+        for &size in dims {
+            let mut dim = vec![0x08];
+            varint(size, &mut dim);
+            shape.extend(field(0x12, &dim));
         }
-        let mut event = vec![0x10, 0x02, 0x2a];
-        varint(summary.len(), &mut event);
-        event.extend(summary);
-        let mut bytes = scalar("before", 1);
-        bytes.extend(frame(&event));
-        bytes.extend(scalar("after", 3));
-        let dir = render(&bytes);
-        assert!(has(&dir, "before") && has(&dir, "after"));
+        let mut tensor = vec![0x08, dtype];
+        tensor.extend(field(0x12, &shape));
+        tensor.extend(body);
+        field(0x42, &tensor)
+    }
+
+    fn header(size: u64) -> Vec<u8> {
+        let length = size.to_le_bytes();
+        let mut bytes = length.to_vec();
+        bytes.extend(masked(&length).to_le_bytes());
+        bytes
+    }
+
+    fn exists(dir: &Dir, path: &str) -> bool {
+        let mut dir = dir;
+        let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
+        for parent in parents.split('/').filter(|part| !part.is_empty()) {
+            match dir.0.get(parent) {
+                Some(Entry::Dir(child)) => dir = child,
+                _ => return false,
+            }
+        }
+        dir.0.contains_key(name)
+    }
+
+    fn served(values: &[u8]) -> Dir {
+        let dir = render(&frame(&summary_event(values)));
         assert_eq!(warning(&dir), None);
+        dir
+    }
+
+    #[test]
+    fn a_record_over_64_mib_is_indexed() {
+        let mut event = summary_event(&field(0x0a, b"\x0a\x05large\x15\x00\x00\x80\x3f"));
+        event.extend(field(0x7a, &vec![0; (64 << 20) + 1]));
+        let dir = render(&frame(&event));
+        assert!(exists(&dir, "scalars/large.tsv"));
+        assert_eq!(warning(&dir), None);
+    }
+
+    #[test]
+    fn a_record_over_1_gib_is_corruption() {
+        let before = scalar("before", 1);
+        let file = |size: u64| [before.clone(), header(size), vec![0; 64]].concat();
+        let mut live = Live::new(&file((1 << 30) + 1));
+        assert_eq!(
+            warning(live.refresh()),
+            Some(expected(
+                before.len(),
+                "length 1073741825 exceeds maximum 1073741824"
+            ))
+        );
+        fs::write(live.path(), file(1 << 30)).unwrap();
+        assert_eq!(warning(live.refresh()), None);
+    }
+
+    #[test]
+    fn an_event_with_many_values_is_indexed() {
+        let values = field(0x0a, b"\x0a\x04many\x15\x00\x00\x80\x3f").repeat(COUNT);
+        assert!(exists(&served(&values), "scalars/many.tsv"));
+    }
+
+    #[test]
+    fn a_histogram_with_many_buckets_is_indexed() {
+        let limits: Vec<u8> = (0..COUNT).flat_map(|n| (n as f64).to_le_bytes()).collect();
+        let counts = 1.0f64.to_le_bytes().repeat(COUNT);
+        let histo = [field(0x32, &limits), field(0x3a, &counts)].concat();
+        let dir = served(&field(
+            0x0a,
+            &[field(0x0a, b"many"), field(0x2a, &histo)].concat(),
+        ));
+        assert!(exists(&dir, "histograms/many"));
+    }
+
+    #[test]
+    fn a_pr_curve_with_many_cells_is_indexed() {
+        let columns = COUNT / 6 + 1;
+        let content = field(0x22, &1.0f32.to_le_bytes().repeat(6 * columns));
+        let dir = served(&value("pr_curves", &tensor(1, &[6, columns], &content)));
+        assert!(exists(&dir, "pr_curves/many/000001.tsv"));
+    }
+
+    #[test]
+    fn a_text_with_many_strings_is_indexed() {
+        let strings = field(0x42, b"x").repeat(COUNT);
+        let dir = served(&value("text", &tensor(7, &[COUNT], &strings)));
+        assert!(exists(&dir, "text/many/000001.txt"));
+    }
+
+    #[test]
+    fn a_tensor_over_64_mib_is_indexed() {
+        let size = (64 << 20) / 4 + 1;
+        let content = field(0x22, &vec![0; 4 * size]);
+        let dir = served(&value("tensors", &tensor(1, &[size], &content)));
+        assert!(exists(&dir, "tensors/many/000001.npy"));
     }
 
     #[test]

@@ -9,7 +9,7 @@ pub(crate) struct Strings<'a> {
 }
 
 impl<'a> Strings<'a> {
-    pub(crate) fn new(shape: Vec<u64>, raw: Vec<&'a [u8]>, budget: &mut usize) -> Option<Self> {
+    pub(crate) fn new(shape: Vec<u64>, raw: Vec<&'a [u8]>) -> Option<Self> {
         if shape.len() > 64 {
             return None;
         }
@@ -18,7 +18,7 @@ impl<'a> Strings<'a> {
             .filter(|&&dim| dim != 0)
             .try_fold(1usize, |n, &dim| n.checked_mul(usize::try_from(dim).ok()?))?;
         let len = if shape.contains(&0) { 0 } else { nonzero };
-        if (raw.len() != len && raw.len() != 1) || len > *budget / 4 {
+        if raw.len() != len && raw.len() != 1 {
             return None;
         }
         let mut width = 1;
@@ -33,10 +33,9 @@ impl<'a> Strings<'a> {
             return None;
         }
         let bytes = len.checked_mul(itemsize)?;
-        if (cells.len() == 1 && len != 1 && bytes > 1024) || bytes > *budget {
+        if cells.len() == 1 && len != 1 && bytes > 1024 {
             return None;
         }
-        *budget -= bytes;
         Some(Self {
             shape,
             cells,
@@ -150,7 +149,7 @@ mod tests {
     #[test]
     fn unicode_npy_keeps_cell_boundaries_and_markdown_escapes_table_cells() {
         let cells: [&[u8]; 4] = [b"line\r\nbreak", b"a|b", b"\xff\0", "😀".as_bytes()];
-        let array = Strings::new(vec![2, 2], cells.to_vec(), &mut 1024).unwrap();
+        let array = Strings::new(vec![2, 2], cells.to_vec()).unwrap();
         assert_eq!(
             array.markdown(),
             b"|   |   |\n| --- | --- |\n| line<br>break | a\\|b |\n| \xef\xbf\xbd\0 | \xf0\x9f\x98\x80 |\n"

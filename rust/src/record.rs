@@ -7,7 +7,7 @@ use rayon::prelude::*;
 
 const HEADER_BYTES: u64 = 12;
 const TRAILER_BYTES: u64 = 4;
-const MAX_PAYLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_PAYLOAD_BYTES: u64 = 1 << 30;
 const BATCH_BYTES: u64 = 8 * 1024 * 1024;
 const BATCH_FRAMES: usize = 4096;
 const DECODE_BYTES: usize = 1024 * 1024;
@@ -660,7 +660,7 @@ mod tests {
             bytes.len() as u64,
             io::ErrorKind::InvalidData,
             0,
-            "length 18446744073709551615 exceeds maximum 67108864",
+            "length 18446744073709551615 exceeds maximum 1073741824",
         );
     }
 }

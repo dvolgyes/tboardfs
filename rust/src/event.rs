@@ -17,15 +17,12 @@ mod schema;
 
 pub(crate) use control::Control;
 
-const MAX_ITEMS: usize = 65_536;
 /// Nesting limit of messages and groups in one Event, as in Python's upb parser.
 const MAX_DEPTH: u8 = 100;
 const DT_STRING: u32 = 7;
 pub(crate) const LARGE_TENSOR: usize = 1024;
 const MAX_REPEATED_TENSOR_BYTES: usize = 1024;
-const MAX_PR_EVENT_CELLS: usize = 65_536;
 const MAX_NUMPY_RANK: usize = 64;
-const MAX_GENERATED_TENSOR_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) struct Event<'a> {
     pub step: i64,
@@ -517,22 +514,6 @@ enum EventPayload<'a> {
     },
 }
 
-struct Budget {
-    histogram_budget: usize,
-    pr_budget: usize,
-    generated_budget: usize,
-}
-
-impl Default for Budget {
-    fn default() -> Self {
-        Self {
-            histogram_budget: MAX_ITEMS,
-            pr_budget: MAX_PR_EVENT_CELLS,
-            generated_budget: MAX_GENERATED_TENSOR_BYTES,
-        }
-    }
-}
-
 pub(crate) fn decode(data: &[u8]) -> std::result::Result<Event<'_>, Failure> {
     schema::validate(data).map_err(Failure::Invalid)?;
     decode_projection(data, None).map_err(Failure::Skipped)
@@ -543,7 +524,6 @@ fn decode_projection<'a>(
     mut inherited: Option<Inherited<'a, '_>>,
 ) -> Result<Event<'a>> {
     let mut wire = Wire::new(data);
-    let mut budget = Budget::default();
     let mut ordinal = 0;
     let mut payload = EventPayload::None;
     let mut event = Event {
@@ -564,14 +544,12 @@ fn decode_projection<'a>(
                     event.metadata.first = None;
                     event.metadata.rest.clear();
                     ordinal = 0;
-                    budget = Budget::default();
                     event.has_values = false;
                 }
                 summary(
                     wire.bytes()?,
                     &mut event.items,
                     &mut event.has_values,
-                    &mut budget,
                     &mut event.metadata,
                     &mut inherited,
                     &mut ordinal,
@@ -610,7 +588,6 @@ fn decode_projection<'a>(
                 event.metadata.first = None;
                 event.metadata.rest.clear();
                 ordinal = 0;
-                budget = Budget::default();
                 event.has_values = false;
             }
             82 => control::validate_message(wire.bytes()?)?,
@@ -661,7 +638,6 @@ fn summary<'a>(
     data: &'a [u8],
     items: &mut Vec<Item<'a>>,
     has_values: &mut bool,
-    budget: &mut Budget,
     metadata: &mut MetadataHints<'a>,
     inherited: &mut Option<Inherited<'a, '_>>,
     ordinal: &mut usize,
@@ -670,21 +646,11 @@ fn summary<'a>(
     while let Some(tag) = wire.next()? {
         if tag == 10 {
             *has_values = true;
-            if *ordinal >= MAX_ITEMS {
-                return Err(limit("too many values in Event"));
-            }
-            value(wire.bytes()?, items, budget, metadata, inherited, *ordinal)?;
+            value(wire.bytes()?, items, metadata, inherited, *ordinal)?;
             *ordinal += 1;
         } else {
             wire.skip(tag, 0)?;
         }
-    }
-    Ok(())
-}
-
-fn reserve_items(items: &[Item<'_>], count: usize) -> Result<()> {
-    if count > MAX_ITEMS - items.len() {
-        return Err(limit("too many typed items in Event"));
     }
     Ok(())
 }
@@ -703,16 +669,10 @@ enum Value<'a> {
 fn value<'a>(
     data: &'a [u8],
     items: &mut Vec<Item<'a>>,
-    budget: &mut Budget,
     metadata: &mut MetadataHints<'a>,
     inherited: &mut Option<Inherited<'a, '_>>,
     ordinal: usize,
 ) -> Result<()> {
-    let Budget {
-        histogram_budget,
-        pr_budget,
-        generated_budget,
-    } = budget;
     let mut wire = Wire::new(data);
     let mut name = "";
     let mut node_name = "";
@@ -794,7 +754,6 @@ fn value<'a>(
         content: plugin_content,
     } = explicit.or(bound).unwrap_or_default();
     if plugin.eq_ignore_ascii_case("hparams") || plugin.eq_ignore_ascii_case("hparams_keras") {
-        reserve_items(items, 2)?;
         let scalar = match active {
             Value::Scalar(value) => Some((value, Dtype::F32)),
             Value::Tensor => tensor.scalar(),
@@ -816,7 +775,6 @@ fn value<'a>(
     let before = items.len();
     let scalar = if has_tensor { tensor.scalar() } else { None };
     if let Some((value, dtype)) = scalar {
-        reserve_items(items, 1)?;
         items.push(Item::Scalar {
             tag: name,
             value,
@@ -834,7 +792,6 @@ fn value<'a>(
             }
         })?;
         if let Some(layout) = parsed {
-            reserve_items(items, 1)?;
             items.push(Item::Layout(layout));
         }
         return Ok(());
@@ -846,15 +803,13 @@ fn value<'a>(
         let Some((tag, part)) = crate::mesh::Part::parse(plugin_content, name) else {
             return Ok(());
         };
-        if let Some(array) = tensor.array(tensor_fields, generated_budget, None)? {
-            reserve_items(items, 1)?;
+        if let Some(array) = tensor.array(tensor_fields, false)? {
             items.push(Item::Mesh { tag, part, array });
         }
         return Ok(());
     }
     match active {
         Value::Scalar(value) => {
-            reserve_items(items, 1)?;
             items.push(Item::Scalar {
                 tag: name,
                 value,
@@ -867,7 +822,6 @@ fn value<'a>(
             } else {
                 Media::Audio
             };
-            reserve_items(items, 1)?;
             items.push(media_item(kind, name, data, None, ordinal));
         }
         Value::Tensor
@@ -877,7 +831,6 @@ fn value<'a>(
                 if let Some(kind) =
                     GraphKind::plugin(plugin).filter(|kind| kind.enabled(plugin_content))
                 {
-                    reserve_items(items, 1)?;
                     items.push(Item::GraphSummary {
                         kind,
                         tag: name,
@@ -911,14 +864,10 @@ fn value<'a>(
                 }
                 _ => None,
             } {
-                let array = tensor.string_array(tensor_fields, generated_budget)?;
-                if let Some(array) = array.filter(|array| {
-                    !matches!(kind, TextKind::PrCurve) || (1..=*pr_budget).contains(&array.len())
-                }) {
-                    if matches!(kind, TextKind::PrCurve) {
-                        *pr_budget -= array.len();
-                    }
-                    reserve_items(items, 1)?;
+                let array = tensor.string_array(tensor_fields)?;
+                if let Some(array) =
+                    array.filter(|array| !matches!(kind, TextKind::PrCurve) || array.len() != 0)
+                {
                     items.push(Item::Strings {
                         tag: name,
                         kind,
@@ -929,16 +878,13 @@ fn value<'a>(
         }
         Value::Tensor if plugin.eq_ignore_ascii_case("scalars") => {}
         Value::Histogram => {
-            if let Some(buckets) = histogram.buckets(*histogram_budget) {
-                *histogram_budget -= buckets.len();
-                reserve_items(items, 1)?;
-                items.push(Item::Histogram { tag: name, buckets });
-            }
+            items.push(Item::Histogram {
+                tag: name,
+                buckets: histogram.buckets(),
+            });
         }
         Value::Tensor if plugin.eq_ignore_ascii_case("histograms") => {
-            if let Some(buckets) = tensor.histogram(tensor_fields, *histogram_budget)? {
-                *histogram_budget -= buckets.len();
-                reserve_items(items, 1)?;
+            if let Some(buckets) = tensor.histogram(tensor_fields)? {
                 items.push(Item::Histogram { tag: name, buckets });
             }
         }
@@ -946,15 +892,12 @@ fn value<'a>(
             if plugin.eq_ignore_ascii_case("pr_curves")
                 || plugin.eq_ignore_ascii_case("pr_curve") =>
         {
-            if let Some(array) = tensor.array(tensor_fields, generated_budget, Some(*pr_budget))? {
-                *pr_budget -= array.len();
-                reserve_items(items, 1)?;
+            if let Some(array) = tensor.array(tensor_fields, true)? {
                 items.push(Item::PrCurve { tag: name, array });
             }
         }
         Value::Tensor if (plugin.is_empty() && scalar.is_none()) || tensor_plugin(plugin) => {
-            if let Some(array) = tensor.array(tensor_fields, generated_budget, None)? {
-                reserve_items(items, 1)?;
+            if let Some(array) = tensor.array(tensor_fields, false)? {
                 items.push(Item::Tensor { tag: name, array });
             }
         }
@@ -975,33 +918,21 @@ fn value<'a>(
             "" => return Ok(()),
             plugin => plugin,
         };
-        if let Some(json) = fallback::render(
-            tensor_fields,
-            name,
-            plugin,
-            plugin_content,
-            has_tensor,
-            *generated_budget,
-        )? {
-            *generated_budget -= json.len();
-            reserve_items(items, 1)?;
-            items.push(Item::Fallback {
-                tag: name,
-                plugin: match explicit {
-                    Some(binding) if !binding.plugin.is_empty() => Cow::Borrowed(binding.plugin),
-                    _ if bound.is_some_and(|binding| !binding.plugin.is_empty()) => {
-                        Cow::Owned(plugin.to_owned())
-                    }
-                    _ => Cow::Borrowed(match plugin {
-                        "text" => "text",
-                        _ => "tensors",
-                    }),
-                },
-                json,
-            });
-        } else {
-            log::warn!("packed tensor {name:?} exceeds the event export limit");
-        }
+        let json = fallback::render(tensor_fields, name, plugin, plugin_content, has_tensor)?;
+        items.push(Item::Fallback {
+            tag: name,
+            plugin: match explicit {
+                Some(binding) if !binding.plugin.is_empty() => Cow::Borrowed(binding.plugin),
+                _ if bound.is_some_and(|binding| !binding.plugin.is_empty()) => {
+                    Cow::Owned(plugin.to_owned())
+                }
+                _ => Cow::Borrowed(match plugin {
+                    "text" => "text",
+                    _ => "tensors",
+                }),
+            },
+            json,
+        });
     }
     Ok(())
 }
@@ -1087,9 +1018,9 @@ impl LegacyHistogram {
             match tag {
                 9 => self.min = f64::from_bits(wire.fixed64()?),
                 17 => self.max = f64::from_bits(wire.fixed64()?),
-                49 => self.add_double(f64::from_bits(wire.fixed64()?), false)?,
+                49 => self.add_double(f64::from_bits(wire.fixed64()?), false),
                 50 => self.read_doubles(wire.bytes()?, false)?,
-                57 => self.add_double(f64::from_bits(wire.fixed64()?), true)?,
+                57 => self.add_double(f64::from_bits(wire.fixed64()?), true),
                 58 => self.read_doubles(wire.bytes()?, true)?,
                 _ => wire.skip(tag, 0)?,
             }
@@ -1108,36 +1039,25 @@ impl LegacyHistogram {
         }
         let mut wire = Wire::new(data);
         while !wire.reader.is_eof() {
-            if values.len() == MAX_ITEMS {
-                return Err(limit("too many histogram buckets"));
-            }
             values.push(f64::from_bits(wire.fixed64()?));
         }
         Ok(())
     }
-    fn add_double(&mut self, value: f64, counts: bool) -> Result<()> {
-        let values = if counts {
-            &mut self.counts
+    fn add_double(&mut self, value: f64, counts: bool) {
+        if counts {
+            self.counts.push(value);
         } else {
-            &mut self.limits
-        };
-        if values.len() == MAX_ITEMS {
-            return Err(limit("too many histogram buckets"));
+            self.limits.push(value);
         }
-        values.push(value);
-        Ok(())
     }
 
-    fn buckets(&self, budget: usize) -> Option<Vec<[f64; 3]>> {
+    fn buckets(&self) -> Vec<[f64; 3]> {
         let Some(start) = self.counts.iter().position(|count| *count > 0.0) else {
-            return Some(Vec::new());
+            return Vec::new();
         };
         let end = self.counts.iter().rposition(|count| *count > 0.0).unwrap();
         let inner_count = (end - start).min(self.limits.len().saturating_sub(start));
         let full_count = (end - start + 1).min(inner_count + 1);
-        if full_count > budget {
-            return None;
-        }
         let mut buckets = Vec::with_capacity(full_count);
         for offset in 0..full_count {
             buckets.push([
@@ -1154,7 +1074,7 @@ impl LegacyHistogram {
                 self.counts[start + offset],
             ]);
         }
-        Some(buckets)
+        buckets
     }
 }
 
@@ -1328,8 +1248,8 @@ impl<'a> Tensor<'a> {
         Ok(())
     }
 
-    fn string_array(&self, fields: &'a [u8], budget: &mut usize) -> Result<Option<Strings<'a>>> {
-        if self.shape.unknown_rank || self.shape.rank > MAX_NUMPY_RANK || self.strings > MAX_ITEMS {
+    fn string_array(&self, fields: &'a [u8]) -> Result<Option<Strings<'a>>> {
+        if self.shape.unknown_rank || self.shape.rank > MAX_NUMPY_RANK {
             return Ok(None);
         }
         let mut raw = Vec::with_capacity(self.strings);
@@ -1348,15 +1268,10 @@ impl<'a> Tensor<'a> {
                 }
             }
         }
-        Ok(Strings::new(self.shape.dimensions().collect(), raw, budget))
+        Ok(Strings::new(self.shape.dimensions().collect(), raw))
     }
 
-    fn array(
-        &self,
-        fields: &'a [u8],
-        generated_budget: &mut usize,
-        pr_budget: Option<usize>,
-    ) -> Result<Option<Array<'a>>> {
+    fn array(&self, fields: &'a [u8], nonempty: bool) -> Result<Option<Array<'a>>> {
         let Some(spec) = numeric_dtype(self.dtype) else {
             return Ok(None);
         };
@@ -1381,7 +1296,7 @@ impl<'a> Tensor<'a> {
         }
         let byte_count = if empty { 0 } else { nonzero_bytes };
         let count = byte_count / spec.width;
-        if pr_budget.is_some_and(|budget| count == 0 || count > budget) {
+        if nonempty && count == 0 {
             return Ok(None);
         }
         let data = if !self.content.is_empty() {
@@ -1389,10 +1304,6 @@ impl<'a> Tensor<'a> {
                 return Ok(None);
             }
             if self.dtype == 14 {
-                if byte_count > *generated_budget {
-                    return Ok(None);
-                }
-                *generated_budget -= byte_count;
                 let mut data = Vec::with_capacity(byte_count);
                 for bits in self.content.chunks_exact(2) {
                     data.extend_from_slice(&[0, 0, bits[0], bits[1]]);
@@ -1402,13 +1313,9 @@ impl<'a> Tensor<'a> {
                 Cow::Borrowed(self.content)
             }
         } else {
-            if byte_count > *generated_budget {
-                return Ok(None);
-            }
             let Some(data) = self.repeated_array(fields, spec, byte_count)? else {
                 return Ok(None);
             };
-            *generated_budget -= data.len();
             Cow::Owned(data)
         };
         Ok(Some(Array {
@@ -1561,12 +1468,8 @@ impl<'a> Tensor<'a> {
         };
         Some((value, Dtype::tensor(self.dtype)?))
     }
-    fn histogram(&self, fields: &'a [u8], bucket_budget: usize) -> Result<Option<Vec<[f64; 3]>>> {
-        if self.shape.unknown_rank
-            || self.shape.rank != 2
-            || self.shape.second != 3
-            || self.shape.first > bucket_budget as u64
-        {
+    fn histogram(&self, fields: &'a [u8]) -> Result<Option<Vec<[f64; 3]>>> {
+        if self.shape.unknown_rank || self.shape.rank != 2 || self.shape.second != 3 {
             return Ok(None);
         }
         let (field, wire_type, width) = match self.dtype {
@@ -1740,7 +1643,6 @@ impl<'a> Tensor<'a> {
             return Ok(());
         }
         if self.content.is_empty() {
-            reserve_items(items, self.strings)?;
             self.samples(fields, |index, data| {
                 items.push(media_item(
                     Media::Embedded {
@@ -1761,7 +1663,6 @@ impl<'a> Tensor<'a> {
                 && self.numbers.iter().all(|r| r.count == 0)
                 && self.shape.dimensions().try_fold(4u64, u64::checked_mul)
                     == Some(self.content.len() as u64);
-            reserve_items(items, 1)?;
             items.push(media_item(
                 Media::Embedded { packed_float },
                 name,
@@ -1796,7 +1697,6 @@ impl<'a> Tensor<'a> {
                 (0, 2)
             }
             Media::Video if !self.content.is_empty() => {
-                reserve_items(items, 1)?;
                 items.push(media_item(kind, name, self.content, None, ordinal));
                 return Ok(true);
             }
@@ -1807,7 +1707,6 @@ impl<'a> Tensor<'a> {
         if total == 0 {
             return Ok(kind != Media::Video);
         }
-        reserve_items(items, total)?;
         self.samples(fields, |index, data| {
             if index >= skip && (index - skip) % stride == 0 {
                 let sample = (total > 1).then_some(((index - skip) / stride, total));
@@ -2662,7 +2561,7 @@ mod tests {
     #[test]
     fn retains_tf2_histogram_with_oversized_declared_shape_as_fallback() {
         let mut dim = vec![8];
-        dim.extend(varint(MAX_ITEMS as u64 + 1));
+        dim.extend(varint(65_537));
         let shape = [bytes_field(2, &dim), bytes_field(2, &[8, 3])].concat();
         let mut tensor = vec![8, 1];
         tensor.extend(bytes_field(2, &shape));

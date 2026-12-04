@@ -25,12 +25,11 @@ pub(super) fn render(
     plugin: &str,
     plugin_content: &[u8],
     has_tensor: bool,
-    budget: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Vec<u8>> {
     let mut tensor = Tensor::default();
     walk_tensor(fields, has_tensor, |wire, field| tensor.read(wire, field))?;
 
-    let mut json = Json::new(budget);
+    let mut json = Json::default();
     json.push(b"{\"plugin_name\":");
     json.string(plugin);
     json.push(b",\"tag\":");
@@ -45,18 +44,16 @@ pub(super) fn render(
         if tensor.has_shape {
             json.push(b",\"shape\":[");
             let mut first = true;
-            if !json.exceeded {
-                walk_tensor(fields, true, |wire, field| {
-                    if field == 18 {
-                        read_shape(wire.bytes()?, &mut tensor.unknown_rank, |size| {
-                            json.separator(&mut first);
-                            json.number(size);
-                        })
-                    } else {
-                        wire.skip(field, 0)
-                    }
-                })?;
-            }
+            walk_tensor(fields, true, |wire, field| {
+                if field == 18 {
+                    read_shape(wire.bytes()?, &mut tensor.unknown_rank, |size| {
+                        json.separator(&mut first);
+                        json.number(size);
+                    })
+                } else {
+                    wire.skip(field, 0)
+                }
+            })?;
             json.push(b"]");
             if tensor.unknown_rank {
                 json.push(b",\"unknown_rank\":true");
@@ -70,9 +67,6 @@ pub(super) fn render(
             json.push(b",\"values\":{");
             let mut first_field = true;
             for &(number, scalar) in VALUE_FIELDS {
-                if json.exceeded {
-                    break;
-                }
                 if tensor.values & (1 << number) == 0 {
                     continue;
                 }
@@ -93,7 +87,7 @@ pub(super) fn render(
             }
             json.push(b"}");
         }
-        if tensor.has_strings && !json.exceeded {
+        if tensor.has_strings {
             json.push(b",\"string_val\":[");
             let mut first = true;
             walk_tensor(fields, true, |wire, field| {
@@ -110,7 +104,7 @@ pub(super) fn render(
         json.push(b"}");
     }
     json.push(b"}\n");
-    Ok((!json.exceeded).then_some(json.data))
+    Ok(json.data)
 }
 
 fn walk_tensor<'a>(
@@ -221,10 +215,8 @@ impl Scalar {
         let scanning = output.is_none();
         let mut emit = |value| {
             if let Some((json, first)) = output.as_mut() {
-                if !json.exceeded {
-                    json.separator(first);
-                    self.emit(json, value);
-                }
+                json.separator(first);
+                self.emit(json, value);
             }
         };
         match field & 7 {
@@ -276,39 +268,14 @@ impl Scalar {
     }
 }
 
+#[derive(Default)]
 struct Json {
     data: Vec<u8>,
-    budget: usize,
-    exceeded: bool,
 }
 
 impl Json {
-    fn new(budget: usize) -> Self {
-        Self {
-            data: Vec::new(),
-            budget,
-            exceeded: false,
-        }
-    }
-
-    fn reserve(&mut self, len: usize) -> bool {
-        if self.exceeded || len > self.budget - self.data.len() {
-            self.exceeded = true;
-            return false;
-        }
-        let needed = self.data.len() + len;
-        if needed > self.data.capacity() {
-            let capacity = needed.max(self.data.capacity().saturating_mul(2).max(64));
-            self.data
-                .reserve_exact(capacity.min(self.budget) - self.data.len());
-        }
-        true
-    }
-
     fn push(&mut self, data: &[u8]) {
-        if self.reserve(data.len()) {
-            self.data.extend_from_slice(data);
-        }
+        self.data.extend_from_slice(data);
     }
 
     fn separator(&mut self, first: &mut bool) {
@@ -334,45 +301,21 @@ impl Json {
     }
 
     fn string(&mut self, value: &str) {
-        if self.exceeded {
-            return;
-        }
-        let mut len = value.len() + 2;
-        let available = self.budget - self.data.len();
-        for byte in value.bytes() {
-            if len > available {
-                self.exceeded = true;
-                return;
-            }
-            len += match byte {
-                b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
-                0..=31 => 5,
-                _ => 0,
-            };
-        }
-        if self.reserve(len) {
-            write_json_string(&mut self.data, value)
-                .expect("writing JSON to a byte vector cannot fail");
-        }
+        write_json_string(&mut self.data, value)
+            .expect("writing JSON to a byte vector cannot fail");
     }
 
     fn bytes(&mut self, bytes: &[u8]) {
-        if self.exceeded {
-            return;
-        }
         match std::str::from_utf8(bytes) {
             Ok(value) => self.string(value),
             Err(_) => {
-                let len = bytes.len().div_ceil(3) * 4;
-                if self.reserve(len + b"{\"base64\":\"\"}".len()) {
-                    self.push(b"{\"base64\":\"");
-                    let start = self.data.len();
-                    self.data.resize(start + len, 0);
-                    STANDARD
-                        .encode_slice(bytes, &mut self.data[start..])
-                        .expect("output is sized for padded base64");
-                    self.push(b"\"}");
-                }
+                self.push(b"{\"base64\":\"");
+                let start = self.data.len();
+                self.data.resize(start + bytes.len().div_ceil(3) * 4, 0);
+                STANDARD
+                    .encode_slice(bytes, &mut self.data[start..])
+                    .expect("output is sized for padded base64");
+                self.push(b"\"}");
             }
         }
     }
@@ -421,9 +364,7 @@ mod tests {
         let mut fields = Vec::new();
         tensor(&first, &mut fields);
         tensor(&second, &mut fields);
-        let output = render(&fields, "tag", "unknown", &[], true, 4096)
-            .unwrap()
-            .unwrap();
+        let output = render(&fields, "tag", "unknown", &[], true).unwrap();
         let text = std::str::from_utf8(&output).unwrap();
         assert!(text.contains("\"dtype\":7"));
         assert!(text.contains("\"shape\":[127]"));
@@ -434,19 +375,16 @@ mod tests {
     }
 
     #[test]
-    fn supports_metadata_only_and_obeys_budget() {
+    fn supports_metadata_only() {
         assert_eq!(
-            render(&[], "tag", "plugin", b"\xff", false, 256).unwrap(),
-            Some(
-                b"{\"plugin_name\":\"plugin\",\"tag\":\"tag\",\"plugin_content\":{\"base64\":\"/w==\"}}\n"
-                    .to_vec()
-            )
+            render(&[], "tag", "plugin", b"\xff", false).unwrap(),
+            b"{\"plugin_name\":\"plugin\",\"tag\":\"tag\",\"plugin_content\":{\"base64\":\"/w==\"}}\n"
+                .to_vec()
         );
-        assert_eq!(render(&[], "tag", "plugin", &[], false, 1).unwrap(), None);
     }
 
     #[test]
-    fn rejects_malformed_suffix_even_when_output_would_exceed_budget() {
-        assert!(render(&[0x42, 2, 8], "tag", "plugin", &[], true, 1).is_err());
+    fn rejects_malformed_suffix() {
+        assert!(render(&[0x42, 2, 8], "tag", "plugin", &[], true).is_err());
     }
 }
