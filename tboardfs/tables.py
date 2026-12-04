@@ -213,7 +213,7 @@ class _TableExport:
         """
         if values.ndim == 0 or values.dtype not in _JSON_NUMBERS:
             return None
-        if values.dtype.kind == "f":
+        if values.dtype.kind == "f" and values.size:
             if not np.isfinite(values).all():
                 return None
             values = values.astype(np.float64, copy=False)

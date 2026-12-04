@@ -1873,6 +1873,71 @@ mod tests {
         assert!(exists(&dir, "tensors/many/000001.npy"));
     }
 
+    const ONE: [u8; 5] = [0x2d, 0, 0, 0x80, 0x3f];
+
+    fn npy(dtype: u8, dims: &[usize], body: &[u8]) -> bool {
+        let dir = served(&value("tensors", &tensor(dtype, dims, body)));
+        exists(&dir, "tensors/many/000001.npy")
+    }
+
+    #[test]
+    fn a_record_length_of_2_64_minus_1_is_corruption() {
+        let before = scalar("before", 1);
+        let dir = render(&[before.clone(), header(u64::MAX), vec![0; 64]].concat());
+        assert_eq!(
+            warning(&dir),
+            Some(expected(
+                before.len(),
+                "length 18446744073709551615 exceeds maximum 1073741824"
+            ))
+        );
+    }
+
+    #[test]
+    fn one_number_fills_at_most_1024_bytes() {
+        assert!(npy(1, &[256], &ONE));
+        assert!(!npy(1, &[257], &ONE));
+    }
+
+    #[test]
+    fn one_string_fills_at_most_1024_bytes() {
+        let text = |size| {
+            let dir = served(&value("text", &tensor(7, &[size], &field(0x42, b"x"))));
+            exists(&dir, "text/many/000001.txt")
+        };
+        assert!(text(256));
+        assert!(!text(257));
+    }
+
+    #[test]
+    fn a_tensor_has_at_most_64_dimensions() {
+        assert!(npy(1, &[1; 64], &ONE));
+        assert!(!npy(1, &[1; 65], &ONE));
+    }
+
+    #[test]
+    fn an_empty_array_must_fit_numpy_index_range() {
+        assert!(npy(1, &[0, 5], &[]));
+        assert!(npy(1, &[0, (1 << 61) - 1], &[]));
+        assert!(!npy(1, &[0, 1 << 61], &[]));
+        assert!(npy(19, &[0, (1 << 62) - 1], &[]));
+        assert!(!npy(19, &[0, 1 << 62], &[]));
+    }
+
+    #[test]
+    fn tensor_content_must_fill_the_shape() {
+        let content = |count| field(0x22, &1.0f32.to_le_bytes().repeat(count));
+        assert!(!npy(1, &[4], &content(3)));
+        assert!(npy(1, &[4], &content(4)));
+        assert!(!npy(1, &[4], &content(5)));
+    }
+
+    #[test]
+    fn an_empty_pr_curve_is_not_a_table() {
+        let dir = served(&value("pr_curves", &tensor(1, &[6, 0], &[])));
+        assert!(!exists(&dir, "pr_curves/many/000001.tsv"));
+    }
+
     #[test]
     fn repaired_region_removes_the_warning() {
         use std::os::unix::fs::FileExt;
