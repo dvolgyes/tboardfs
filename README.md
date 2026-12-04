@@ -43,6 +43,9 @@ The Python package has two commands:
 - `tboardfs-file` lists and copies the same virtual files without FUSE, for example in scripts, in containers, or on
   machines where you cannot mount.
 
+On x86-64 Linux, `tboardfs` runs a bundled, faster Rust mount and uses the Python mount elsewhere; `--backend python` or
+`--backend rust` selects one explicitly.
+
 ## Installation
 
 tboardfs needs Python 3.12 or later.
