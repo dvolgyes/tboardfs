@@ -1,3 +1,11 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["tboardfs"]
+#
+# [tool.uv.sources]
+# tboardfs = { path = ".." }
+# ///
 """Generate the Rust RunMetadata descriptor set from the vendored protobufs."""
 
 import sys
