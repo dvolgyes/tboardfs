@@ -35,7 +35,7 @@ dependencies = [
 ]
 
 [project.scripts]
-tboardfs = "tboardfs:main"
+tboardfs = "tboardfs.launch:main"
 tboardfs-file = "tboardfs.file_cli:main"
 
 [build-system]

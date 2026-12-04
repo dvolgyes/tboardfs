@@ -88,6 +88,10 @@ The Rust mount accepts the options of the Python mount command:
 - A background mount shows only warnings, errors and the recommendation on the terminal until it is ready.
 - The mount accepts `--cache-size-mb` but ignores it with a warning, because rendered files stay in its tree.
 
+The `tboardfs` command runs `tboardfs/bin/tboardfs-rust` with the same arguments when the installed package contains an
+executable copy of it, and the Python mount otherwise. Set `TBOARDFS_ENGINE=python` to always use the Python mount. Set
+`TBOARDFS_ENGINE=rust` to fail when the package does not contain the Rust mount.
+
 For a static x86-64 GNU build, run:
 
 ```sh
