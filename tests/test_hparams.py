@@ -1,6 +1,7 @@
 """hparams.json follows the TensorBoard hparams plugin for one run."""
 
 import json
+import struct
 from pathlib import Path
 from typing import Any
 
@@ -142,3 +143,24 @@ def test_the_experiment_may_follow_the_session(tmp_path: Path) -> None:
     data = _hparams(tmp_path, _start(0.1, 5.0), _experiment("loss"))
 
     assert data["experiment"]["metric_infos"][0]["name"]["tag"] == "loss"
+
+
+def _bfloat16(tag: str, step: int, bits: int) -> bytes:
+    event = compat_pb2.Event(wall_time=2.0 + step, step=step)
+    value = event.summary.value.add(tag=tag)
+    value.metadata.plugin_data.plugin_name = "scalars"
+    value.tensor.dtype = 14
+    value.tensor.tensor_content = struct.pack("<H", bits)
+    return _frame(event)
+
+
+def test_a_metric_has_the_digits_of_its_type(tmp_path: Path) -> None:
+    """A float32 metric has float32 digits, and a bfloat16 one bfloat16 digits."""
+    data = _hparams(
+        tmp_path,
+        _start(0.1, 5.0),
+        _scalar("third", 1, 1 / 3),
+        _bfloat16("tenth", 1, 0x3DCD),
+    )
+
+    assert data["metrics"] == {"tenth": 0.1, "third": 0.33333334}

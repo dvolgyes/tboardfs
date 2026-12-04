@@ -77,11 +77,17 @@ class _HparamsRecords:
         else:
             tags = sorted(scalars)
         return {
-            tag: _TableExport.json_safe(scalars[tag]["value"][-1])
-            if tag in scalars
-            else None
+            tag: _HparamsRecords.last(scalars[tag]) if tag in scalars else None
             for tag in tags
         }
+
+    @staticmethod
+    def last(series: dict[str, np.ndarray]) -> object:
+        """Return the last value of a scalar series, with the digits of its type."""
+        row = {name: values[-1:] for name, values in series.items()}
+        return _TableExport.json_safe(
+            _TableExport.narrow_digits(row, "json")["value"][0]
+        )
 
     @staticmethod
     def spell_non_finite(message: Message) -> None:

@@ -139,6 +139,15 @@ impl Dtype {
         }
     }
 
+    /// Return the value of a row in this column type for JSON: a float has the
+    /// shortest digits of its source format and of this type.
+    pub(crate) fn text(self, row: &Row) -> Number {
+        match self.cast(text_value(row)) {
+            Number::Float(n) => Number::Float(shortest(n, self.precision())),
+            value => value,
+        }
+    }
+
     pub(crate) fn cast(self, value: Number) -> Number {
         match self {
             Self::F64 => Number::Float(as_f64(value)),
@@ -306,10 +315,7 @@ fn render_ordered<'a>(
             row_count,
             |row, column| {
                 Cell::Real(if column == 4 {
-                    match dtype.cast(text_value(row)) {
-                        Number::Float(n) => Number::Float(shortest(n, dtype.precision())),
-                        value => value,
-                    }
+                    dtype.text(row)
                 } else {
                     cell(row, &epoch, column)
                 })

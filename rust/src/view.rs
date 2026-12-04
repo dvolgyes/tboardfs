@@ -752,7 +752,7 @@ fn render(options: &Options, index: &Index, assets: &sidecars::Assets) -> io::Re
             .rows
             .iter()
             .max_by_key(|row| row.step)
-            .map(|row| (tag.as_str(), series.dtype().cast(row.value)))
+            .map(|row| (tag.as_str(), series.dtype().text(row)))
     });
     if let Some(json) = hparams.render(metrics) {
         dir.dir("hparams".into()).timed_file(
@@ -2327,6 +2327,37 @@ mod tests {
                 assert_eq!(values, ["0.1", "0.2"], "dtype {narrow} files {files}");
             }
         }
+    }
+
+    #[test]
+    fn a_metric_has_the_digits_of_its_type() {
+        let named = |tag: &str, body: &[u8]| {
+            field(0x0a, &[field(0x0a, tag.as_bytes()), body.to_vec()].concat())
+        };
+        let mut plugin = field(0x0a, b"hparams");
+        plugin.extend(field(0x12, &[0x1a, 0x00]));
+        let start = named(
+            "_hparams_/session_start_info",
+            &field(0x4a, &field(0x0a, &plugin)),
+        );
+        let mut third = vec![0x15];
+        third.extend((1.0_f32 / 3.0).to_le_bytes());
+        let mut tenth = field(0x4a, &field(0x0a, &field(0x0a, b"scalars")));
+        tenth.extend(tensor(
+            DT_BFLOAT16,
+            &[],
+            &field(0x22, &0x3dcd_u16.to_le_bytes()),
+        ));
+        let data: Vec<u8> = [start, named("third", &third), named("tenth", &tenth)]
+            .iter()
+            .flat_map(|values| frame(&summary_event(values)))
+            .collect();
+        let mut live = Live::new(&data);
+        let json = text(live.refresh(), "hparams/hparams.json");
+        assert!(
+            json.contains(r#""metrics":{"tenth":0.1,"third":0.33333334}"#),
+            "{json}"
+        );
     }
 
     #[test]
