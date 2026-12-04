@@ -23,6 +23,16 @@ impl Precision {
             dtype => Minifloat::of(dtype).map(Self::Mini),
         }
     }
+
+    /// Return the format of a TensorProto dtype id whose values a float64
+    /// table widens: float32, float16, or a narrow format.
+    pub(crate) fn widened(dtype: u32) -> Option<Self> {
+        match dtype {
+            1 => Some(Self::Single),
+            19 => Some(Self::Half),
+            dtype => Self::narrow(dtype),
+        }
+    }
 }
 
 /// The values that a minifloat keeps at the top or bottom of its patterns.

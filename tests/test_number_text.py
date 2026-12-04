@@ -297,3 +297,33 @@ def test_a_pr_curve_has_the_digits_of_its_type(
 
     numbers = set(NUMBER.findall(text.split("\n", 1)[1]))
     assert numbers - {"0.0", "1.0"} == {"0.1"}
+
+
+@pytest.mark.parametrize(
+    ("dtype", "values", "exact"),
+    [
+        (1, np.full((1, 3), 0.1, "<f4"), float(np.float32(0.1))),
+        (DT_HALF, np.full((1, 3), 0x2E66, "<u2"), float(np.float16(0.1))),
+        (DT_BFLOAT16, np.full((1, 3), 0x3DCD, "<u2"), 0.10009765625),
+        (DT_FLOAT8_E4M3FN, np.full((1, 3), 0x1D, "u1"), 0.1015625),
+    ],
+)
+def test_a_histogram_has_the_digits_of_its_type(
+    tmp_path: Path, dtype: int, values: np.ndarray, exact: float
+) -> None:
+    event, tensor = _tensor("histograms", dtype, list(values.shape))
+    event.step = 1
+    tensor.tensor_content = values.tobytes()
+    path = tmp_path / "events.out.tfevents.1.host"
+    path.write_bytes(_frame(event.SerializeToString()))
+    fs = TensorBoardFS(tmp_path, scalar_formats="json,tsv,npz")
+    buckets = ["bucket_left", "bucket_right", "count"]
+
+    rows = _read(fs, "/histograms/many/000001.json").decode()
+    tsv = _read(fs, "/histograms/many/000001.tsv").decode().splitlines()
+    archive = np.load(io.BytesIO(_read(fs, "/histograms/many/000001.npz")))
+
+    assert re.findall(r'"(?:bucket_\w+|count)": ([^,\n}]+)', rows) == ["0.1"] * 3
+    assert [line.split("\t")[-3:] for line in tsv] == [buckets, ["0.1"] * 3]
+    assert archive.files[-3:] == buckets
+    assert [archive[name].tolist() for name in buckets] == [[exact]] * 3

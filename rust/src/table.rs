@@ -7,6 +7,7 @@ use zip::write::SimpleFileOptions;
 use crate::event::{Cell, Number};
 use crate::float_text::write_json;
 
+#[derive(Clone)]
 pub(crate) enum Column {
     Int(&'static str, Vec<i64>),
     Float(&'static str, Vec<f64>),

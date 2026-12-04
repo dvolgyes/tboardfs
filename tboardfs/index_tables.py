@@ -5,10 +5,11 @@ from types import MappingProxyType
 
 import numpy as np
 
-from tboardfs.float_text import NARROW
+from tboardfs.float_text import NARROW, WIDENED
 from tboardfs.index_wire import _IndexReader, _IndexWriter
 
-_NARROW_CODES = np.array([0, *sorted(NARROW)], np.uint8)
+_SCALAR_CODES = np.array([0, *sorted(NARROW)], np.uint8)
+_HISTOGRAM_CODES = np.array([0, *sorted(WIDENED)], np.uint8)
 _COMMON = MappingProxyType(
     {
         "_inherits_epoch": "b1",
@@ -26,6 +27,7 @@ _HISTOGRAM = MappingProxyType(
         "bucket_left": "f8",
         "bucket_right": "f8",
         "count": "f8",
+        "_narrow": "u1",
     }
 )
 _DTYPES = MappingProxyType(
@@ -145,6 +147,7 @@ class TableSection:
         """Bound expanded histogram rows by actual bytes and scalar rows by source size."""
         schema = _HISTOGRAM if histogram else _SCALAR
         max_rows = len(reader.remaining) if histogram else source_size
+        codes = _HISTOGRAM_CODES if histogram else _SCALAR_CODES
         tables: Tables = {}
         mtimes: dict[str, float] = {}
         count = reader.items(width=3)
@@ -157,7 +160,7 @@ class TableSection:
                 raise ValueError("invalid index table tag or time")
             tables[tag] = TableSection._read_columns(reader, schema, max_rows)
             narrow = tables[tag].get("_narrow")
-            if narrow is not None and not np.isin(narrow, _NARROW_CODES).all():
+            if narrow is not None and not np.isin(narrow, codes).all():
                 raise ValueError("invalid index narrow float type")
             mtimes[tag] = mtime
         return tables, mtimes

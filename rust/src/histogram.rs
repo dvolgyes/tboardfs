@@ -1,3 +1,4 @@
+use crate::float_text::{Precision, shortest};
 use crate::table::Column;
 
 const BASIS_POINTS: [f64; 9] = [0., 668., 1587., 3085., 5000., 6915., 8413., 9332., 10000.];
@@ -8,6 +9,8 @@ pub(crate) struct Observation {
     pub buckets: Vec<[f64; 3]>,
     pub time: f64,
     pub relative: f64,
+    /// Format of a float source that the bucket values widen, if any.
+    pub source: Option<Precision>,
 }
 
 fn sum_counts(buckets: &[[f64; 3]]) -> f64 {
@@ -151,6 +154,32 @@ pub(crate) fn tables(
     [histogram, distribution]
 }
 
+/// Return the histogram columns for text, where a bucket of a narrower float
+/// source has the shortest digits of its format; None if no bucket has one.
+pub(crate) fn text(histogram: &[Column], observations: &[Observation]) -> Option<Vec<Column>> {
+    if observations.iter().all(|item| item.source.is_none()) {
+        return None;
+    }
+    let sources: Vec<Option<Precision>> = observations
+        .iter()
+        .flat_map(|item| std::iter::repeat_n(item.source, item.buckets.len()))
+        .collect();
+    let digits = |values: &[f64]| {
+        values
+            .iter()
+            .zip(&sources)
+            .map(|(&value, source)| source.map_or(value, |precision| shortest(value, precision)))
+            .collect()
+    };
+    let columns = histogram.iter().map(|column| match column {
+        Column::Float(name @ ("bucket_left" | "bucket_right" | "count"), values) => {
+            Column::Float(name, digits(values))
+        }
+        column => column.clone(),
+    });
+    Some(columns.collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,11 +286,13 @@ mod tests {
                     buckets: vec![[0., 1., 0.], [1., 2., 0.]],
                     time: 20.5,
                     relative: 0.,
+                    source: None,
                 },
                 Observation {
                     buckets: vec![[4., 7., 0.]],
                     time: 45.5,
                     relative: 25.,
+                    source: None,
                 },
             ],
         );

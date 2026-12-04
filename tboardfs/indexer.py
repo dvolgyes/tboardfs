@@ -14,6 +14,7 @@ from tboardfs.crc32c import masked_crc32c
 from tboardfs.epochs import _Epochs
 from tboardfs.event_source import SCAN_BUFFER, EventSource
 from tboardfs.file_status import FileIdentity
+from tboardfs.float_text import WIDENED
 from tboardfs.frame_ref import FrameRef
 from tboardfs.indexed_frame import IndexedFrame
 from tboardfs.media_index import _BinaryWriter, _MediaIndex
@@ -726,8 +727,11 @@ class _EventIndexer:
             return
         tag = value["tag"]
         epoch, step, wall_time, relative_time = timing
+        dtype = None if "histo" in value else (value.get("tensor") or {}).get("dtype")
+        narrow = dtype if dtype in WIDENED else 0
         rows = state.histogram_rows[tag]
         for index, (left, right, count) in enumerate(buckets):
+            rows["_narrow"].append(narrow)
             rows["_start"].append(index == 0)
             rows["step"].append(step)
             rows["epoch"].append(epoch)

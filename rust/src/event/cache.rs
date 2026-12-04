@@ -93,7 +93,11 @@ pub(crate) fn encode(data: &[u8], event: &Event<'_>, out: &mut Vec<u8>) {
                 }
                 w.usize(*value_ordinal);
             }
-            Item::Histogram { tag, buckets } => {
+            Item::Histogram {
+                tag,
+                buckets,
+                narrow,
+            } => {
                 w.u8(3);
                 if !w.text(data, tag) || buckets.len() > MAX_ITEMS || !w.count(buckets.len()) {
                     w.out.clear();
@@ -104,6 +108,7 @@ pub(crate) fn encode(data: &[u8], event: &Event<'_>, out: &mut Vec<u8>) {
                         w.u64(v.to_bits());
                     }
                 }
+                w.u8(*narrow);
             }
             Item::Graph {
                 meta,
@@ -273,7 +278,15 @@ pub(crate) fn decode<'a>(data: &'a [u8], cached: &[u8]) -> Option<Event<'a>> {
                         f64::from_bits(r.u64()?),
                     ]);
                 }
-                Item::Histogram { tag, buckets }
+                let narrow = r.u8()?;
+                if narrow != 0 && Precision::widened(u32::from(narrow)).is_none() {
+                    return None;
+                }
+                Item::Histogram {
+                    tag,
+                    buckets,
+                    narrow,
+                }
             }
             4 => {
                 let meta = r.boolean()?;
@@ -578,6 +591,7 @@ mod tests {
                         f64::from_bits(0x8000_0000_0000_0000),
                         f64::NAN,
                     ]],
+                    narrow: 19,
                 },
                 Item::Hparams(Cow::Borrowed(content)),
             ],
@@ -628,7 +642,7 @@ mod tests {
             matches!(&decoded.items[2], Item::Media { kind: Media::Embedded { packed_float: true }, sample: Some((2, 3)), value_ordinal: 9, data: got, .. } if *got == payload)
         );
         assert!(
-            matches!(&decoded.items[3], Item::Histogram { buckets, .. } if buckets[0][0] == f64::NEG_INFINITY && buckets[0][1].to_bits() == 0x8000_0000_0000_0000 && buckets[0][2].is_nan())
+            matches!(&decoded.items[3], Item::Histogram { buckets, narrow: 19, .. } if buckets[0][0] == f64::NEG_INFINITY && buckets[0][1].to_bits() == 0x8000_0000_0000_0000 && buckets[0][2].is_nan())
         );
         assert!(
             matches!(&decoded.items[4], Item::Hparams(Cow::Borrowed(value)) if *value == content)
@@ -659,26 +673,35 @@ mod tests {
     #[test]
     fn an_unknown_narrow_float_type_is_a_fallback() {
         let frame = b"tag";
-        let encoded = |narrow| {
+        let tag = std::str::from_utf8(frame).unwrap();
+        let scalar = |narrow| Item::Scalar {
+            tag,
+            value: Number::Float(0.5),
+            dtype: Dtype::F32,
+            narrow,
+        };
+        let histogram = |narrow| Item::Histogram {
+            tag,
+            buckets: vec![[0.0, 1.0, 2.0]],
+            narrow,
+        };
+        let decodes = |item| {
             let event = Event {
                 step: 0,
                 wall_time: 0.0,
                 control: None,
-                items: vec![Item::Scalar {
-                    tag: std::str::from_utf8(frame).unwrap(),
-                    value: Number::Float(0.5),
-                    dtype: Dtype::F32,
-                    narrow,
-                }],
+                items: vec![item],
                 has_values: true,
                 metadata: MetadataHints::default(),
             };
             let mut encoded = Vec::new();
             encode(frame, &event, &mut encoded);
-            encoded
+            decode(frame, &encoded).is_some()
         };
-        assert!(decode(frame, &encoded(25)).is_some());
-        assert!(decode(frame, &encoded(1)).is_none());
+        assert!(decodes(scalar(25)));
+        assert!(!decodes(scalar(1)));
+        assert!(decodes(histogram(1)));
+        assert!(!decodes(histogram(2)));
     }
 
     #[test]

@@ -14,7 +14,7 @@ from tboardfs.index_wire import _IndexReader, _IndexWriter, exact_value
 from tboardfs.model.event_file_cache import EventFileCache
 from tboardfs.model.restart_mark import RestartMark
 
-_MAGIC = b"TBFSIDX\x03"
+_MAGIC = b"TBFSIDX\x04"
 _BLOCK_PREFIX_BYTES = 8
 type _RestartRow = tuple[object, list[object]]
 

@@ -7,8 +7,9 @@ import numpy as np
 from tboardfs.decimals import near
 from tboardfs.minifloat import MINIFLOATS, Minifloat
 
-BFLOAT16 = 14
+FLOAT, BFLOAT16, HALF = 1, 14, 19
 NARROW = frozenset({BFLOAT16, *MINIFLOATS})
+WIDENED = frozenset({FLOAT, HALF, *NARROW})
 _BFLOAT16_DIGITS = 4
 
 

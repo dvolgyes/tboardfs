@@ -11,7 +11,7 @@ from tboardfs.paths import _Paths
 from tboardfs.run_files import RunFiles
 from tboardfs.skip_failure import skip_failure
 from tboardfs.step_export import StepColumns
-from tboardfs.tables import _TableMerge
+from tboardfs.tables import _TableExport, _TableMerge
 
 
 def add_histogram_files(
@@ -64,7 +64,12 @@ class _HistogramFiles:
         for step, step_series in _TableMerge.split_steps(series):
             distribution = _TableMerge.distribution_from_histogram(step_series)
             del step_series["_start"]
-            histogram_columns = StepColumns(step_series, archives)
+            exact = StepColumns(
+                _TableExport.narrow_digits(step_series, "npz"), archives
+            )
+            text = StepColumns(
+                _TableExport.narrow_digits(step_series, "json"), archives
+            )
             distribution_columns = StepColumns(distribution, archives)
             for fmt in scalar_formats:
                 _HistogramFiles.add_step_table(
@@ -73,7 +78,7 @@ class _HistogramFiles:
                         "tab": "histograms",
                         "tag": tag,
                         "step": step,
-                        "series": histogram_columns,
+                        "series": exact if fmt == "npz" else text,
                         "fmt": fmt,
                         "mtime": mtime,
                     },

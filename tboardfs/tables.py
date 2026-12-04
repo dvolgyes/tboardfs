@@ -11,11 +11,12 @@ import numpy as np
 import orjson
 
 from tboardfs.decode import _Decode
-from tboardfs.float_text import shortest
+from tboardfs.float_text import HALF, shortest
 from tboardfs.histogram_compress import NORMAL_HISTOGRAM_BPS, compress_histogram
 from tboardfs.model import EventFileCache
 
 _HISTOGRAM_PERCENTILES = tuple(point / 100 for point in NORMAL_HISTOGRAM_BPS)
+_NARROW_COLUMNS = frozenset({"value", "bucket_left", "bucket_right", "count"})
 
 # Two-space indents, keys such as numbers as text, a final newline, and
 # NumPy arrays that json_value lets through.
@@ -80,12 +81,13 @@ class _TableExport:
 
     @staticmethod
     def narrow_digits(series: dict[str, np.ndarray], fmt: str) -> dict[str, np.ndarray]:
-        """Drop the narrow mark of scalar rows, and give text their own digits.
+        """Drop the narrow mark of table rows, and give text their own digits.
 
-        A row of a narrow float source, such as bfloat16, holds its exact
-        value in a wider column. In text, the value becomes the shortest
-        decimal of its source format, in the type of the column, so that it
-        prints with those digits. NPZ keeps the exact values.
+        A scalar or histogram row of a narrower float source, such as bfloat16
+        or float32, holds its exact values in a wider column. In text, each
+        value becomes the shortest decimal of its source format, in the type
+        of the column, so that it prints with those digits. NPZ keeps the
+        exact values.
         """
         narrow = series.get("_narrow")
         if narrow is None:
@@ -93,12 +95,14 @@ class _TableExport:
         series = {name: values for name, values in series.items() if name != "_narrow"}
         if fmt == "npz" or not narrow.any():
             return series
-        values = series["value"].copy()
-        for code in np.unique(narrow[narrow != 0]).tolist():
-            rows = narrow == code
-            digits = shortest(values[rows].astype(np.float32), narrow=code)
-            values[rows] = digits.astype(values.dtype)
-        series["value"] = values
+        for name in _NARROW_COLUMNS.intersection(series):
+            values = series[name].copy()
+            for code in np.unique(narrow[narrow != 0]).tolist():
+                rows = narrow == code
+                source = np.float16 if code == HALF else np.float32
+                digits = shortest(values[rows].astype(source), narrow=code)
+                values[rows] = digits.astype(values.dtype)
+            series[name] = values
         return series
 
     @staticmethod
@@ -365,6 +369,7 @@ class _TableRows:
                 "bucket_left": np.asarray(rows["bucket_left"], dtype=np.float64),
                 "bucket_right": np.asarray(rows["bucket_right"], dtype=np.float64),
                 "count": np.asarray(rows["count"], dtype=np.float64),
+                "_narrow": np.asarray(rows["_narrow"], dtype=np.uint8),
             }
             for tag, rows in rows_by_tag.items()
         }
@@ -388,6 +393,7 @@ class _TableRows:
             "bucket_left": [],
             "bucket_right": [],
             "count": [],
+            "_narrow": [],
         }
 
 

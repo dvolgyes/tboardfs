@@ -11,6 +11,7 @@ use rayon::ThreadPool;
 
 use crate::disk_index::{Build, DiskIndex, Reader};
 use crate::event::{self, Cell, GraphKind, Item, Media, Number, TextKind};
+use crate::float_text::Precision;
 use crate::graph_proto;
 use crate::histogram::{self, Observation};
 use crate::hparams::Hparams;
@@ -1165,13 +1166,16 @@ fn index_shard(
                                 );
                             }
                         }
-                        Item::Histogram { tag, buckets }
-                            if !buckets.is_empty() && supported_tag(tag) =>
-                        {
+                        Item::Histogram {
+                            tag,
+                            buckets,
+                            narrow,
+                        } if !buckets.is_empty() && supported_tag(tag) => {
                             let observation = Observation {
                                 buckets,
                                 time,
                                 relative: time - first.unwrap_or(f64::NAN),
+                                source: Precision::widened(u32::from(narrow)),
                             };
                             let steps = if let Some(steps) = index.histograms.get_mut(tag) {
                                 steps
@@ -1413,15 +1417,18 @@ fn write_histograms(
         let epoch = epochs(markers, &tag);
         for (step, observations) in steps {
             let stem = format!("{step:0digits$}");
-            for (kind, columns) in ["histograms", "distributions"]
-                .into_iter()
-                .zip(histogram::tables(step, epoch(step), &observations))
-            {
+            let [buckets, distribution] = histogram::tables(step, epoch(step), &observations);
+            let text = histogram::text(&buckets, &observations);
+            for (kind, exact, text) in [
+                ("histograms", &buckets, text.as_ref().unwrap_or(&buckets)),
+                ("distributions", &distribution, &distribution),
+            ] {
                 let dir = dir.dir(kind.into()).step_tag(&tag, names);
                 for &format in formats {
+                    let columns = if format == Format::Npz { exact } else { text };
                     dir.step_file(
                         format!("{stem}.{}", format.ext()),
-                        Content::Bytes(Arc::new(table::render(&columns, format)?)),
+                        Content::Bytes(Arc::new(table::render(columns, format)?)),
                         false,
                         step,
                         time,
@@ -2029,6 +2036,10 @@ mod tests {
     }
 
     fn text(dir: &Dir, path: &str) -> String {
+        String::from_utf8(bytes(dir, path)).unwrap()
+    }
+
+    fn bytes(dir: &Dir, path: &str) -> Vec<u8> {
         let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
         let mut dir = dir;
         for parent in parents.split('/').filter(|part| !part.is_empty()) {
@@ -2041,7 +2052,7 @@ mod tests {
             Some(Entry::File(Leaf {
                 content: Content::Bytes(bytes),
                 ..
-            })) => String::from_utf8(bytes.to_vec()).unwrap(),
+            })) => bytes.to_vec(),
             _ => panic!("{path} is not a byte file"),
         }
     }
@@ -2358,6 +2369,54 @@ mod tests {
             json.contains(r#""metrics":{"tenth":0.1,"third":0.33333334}"#),
             "{json}"
         );
+    }
+
+    #[test]
+    fn a_histogram_has_the_digits_of_its_type() {
+        use std::io::{Cursor, Read};
+        let cases = [
+            (1, le(&[0.1_f32; 3], f32::to_le_bytes), f64::from(0.1_f32)),
+            (
+                DT_HALF,
+                le(&[0x2e66_u16; 3], u16::to_le_bytes),
+                0.099_975_585_937_5,
+            ),
+            (
+                DT_BFLOAT16,
+                le(&[0x3dcd_u16; 3], u16::to_le_bytes),
+                0.100_097_656_25,
+            ),
+            (25, vec![0x1d; 3], 0.101_562_5),
+        ];
+        let buckets = ["bucket_left", "bucket_right", "count"];
+        for (dtype, data, exact) in cases {
+            let body = tensor(dtype, &[1, 3], &field(0x22, &data));
+            let mut live = Live::new(&frame(&summary_event(&value("histograms", &body))));
+            live.options.histograms = vec![Format::Json, Format::Tsv, Format::Npz];
+            let dir = live.refresh();
+            let json = text(dir, "histograms/many/000001.json");
+            let document: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let values = buckets.map(|key| document[0][key].to_string());
+            assert_eq!(values, ["0.1"; 3], "dtype {dtype}: {json}");
+            let tsv = text(dir, "histograms/many/000001.tsv");
+            let rows: Vec<Vec<&str>> = tsv
+                .lines()
+                .map(|line| line.split('\t').skip(4).collect())
+                .collect();
+            assert_eq!(rows, [buckets, ["0.1"; 3]], "dtype {dtype}: {tsv}");
+            let npz = bytes(dir, "histograms/many/000001.npz");
+            let mut archive = zip::ZipArchive::new(Cursor::new(npz)).unwrap();
+            for name in buckets {
+                let mut npy = Vec::new();
+                archive
+                    .by_name(&format!("{name}.npy"))
+                    .unwrap()
+                    .read_to_end(&mut npy)
+                    .unwrap();
+                let values: Vec<f64> = npyz::NpyFile::new(&npy[..]).unwrap().into_vec().unwrap();
+                assert_eq!(values, [exact], "dtype {dtype} {name}");
+            }
+        }
     }
 
     #[test]

@@ -37,6 +37,7 @@ def _table(*, histogram: bool = False) -> dict[str, np.ndarray]:
             bucket_left=np.array([1.0]),
             bucket_right=np.array([2.0]),
             count=np.array([3.0]),
+            _narrow=np.array([0], dtype=np.uint8),
         )
     else:
         columns["value"] = np.array([2**63 + 1], dtype=np.uint64)
@@ -219,11 +220,14 @@ def test_refuses_object_array(indexed: tuple[EventFileCache, bytes]) -> None:
         IndexCodec.encode(cache)
 
 
+@pytest.mark.parametrize(("histogram", "code"), [(False, 1), (True, 2)])
 def test_rejects_an_unknown_narrow_float_type(
-    indexed: tuple[EventFileCache, bytes],
+    indexed: tuple[EventFileCache, bytes], histogram: bool, code: int
 ) -> None:
+    """A scalar has no float32 mark, as its column has that type."""
     cache, _ = indexed
-    cache.scalars["value"]["_narrow"] = np.array([1], dtype=np.uint8)
+    table = cache.histograms["h"] if histogram else cache.scalars["value"]
+    table["_narrow"] = np.array([code], dtype=np.uint8)
     body = IndexCodec.encode(cache)
     path = cache.source_path
     with path.open("rb") as handle, pytest.raises(ValueError, match="narrow"):

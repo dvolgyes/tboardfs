@@ -62,6 +62,8 @@ pub(crate) enum Item<'a> {
     Histogram {
         tag: &'a str,
         buckets: Vec<[f64; 3]>,
+        /// TensorProto dtype of a float32, float16 or narrow float source, or 0.
+        narrow: u8,
     },
     PrCurve {
         tag: &'a str,
@@ -923,11 +925,16 @@ fn value<'a>(
             items.push(Item::Histogram {
                 tag: name,
                 buckets: histogram.buckets(),
+                narrow: 0,
             });
         }
         Value::Tensor if plugin.eq_ignore_ascii_case("histograms") => {
             if let Some(buckets) = tensor.histogram(tensor_fields)? {
-                items.push(Item::Histogram { tag: name, buckets });
+                items.push(Item::Histogram {
+                    tag: name,
+                    buckets,
+                    narrow: tensor.widened(),
+                });
             }
         }
         Value::Tensor
@@ -1476,6 +1483,10 @@ impl<'a> Tensor<'a> {
 
     fn narrow(&self) -> u8 {
         Precision::narrow(self.dtype).map_or(0, |_| self.dtype as u8)
+    }
+
+    fn widened(&self) -> u8 {
+        Precision::widened(self.dtype).map_or(0, |_| self.dtype as u8)
     }
 
     fn scalar(&self) -> Option<(Number, Dtype)> {
@@ -2642,8 +2653,13 @@ mod tests {
         let event = decode(&bytes).unwrap();
         assert_eq!(event.items.len(), 1);
         match &event.items[0] {
-            Item::Histogram { tag, buckets } => {
+            Item::Histogram {
+                tag,
+                buckets,
+                narrow,
+            } => {
                 assert_eq!(*tag, "loss");
+                assert_eq!(*narrow, 0);
                 assert_eq!(
                     buckets,
                     &[[1.0, 2.0, 2.0], [2.0, 3.0, 0.0], [3.0, 5.0, 3.0]]
@@ -2672,8 +2688,13 @@ mod tests {
         let event = decode(&bytes).unwrap();
         assert_eq!(event.items.len(), 1);
         match &event.items[0] {
-            Item::Histogram { tag, buckets } => {
+            Item::Histogram {
+                tag,
+                buckets,
+                narrow,
+            } => {
                 assert_eq!(*tag, "dist");
+                assert_eq!(*narrow, 1);
                 assert_eq!(buckets, &[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
             }
             _ => panic!("expected TF2 histogram"),
