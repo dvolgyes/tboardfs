@@ -523,7 +523,7 @@ fn vacant(name: String, list: &Listing) -> (String, usize) {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::time::Instant;
 
     use super::*;
@@ -647,7 +647,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             &tree.get(physical).unwrap().data,
-            Data::Physical(file) if file.len == 8 && file.path == PathBuf::from("/source/catalog.json")
+            Data::Physical(file) if file.len == 8 && file.path == Path::new("/source/catalog.json")
         ));
     }
 

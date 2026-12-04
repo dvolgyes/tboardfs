@@ -581,6 +581,16 @@ struct LiveShard {
     first: Option<f64>,
 }
 
+/// What a refresh reads and indexes with, the same for each run of a mount.
+#[derive(Clone, Copy)]
+pub(crate) struct Context<'a> {
+    pub root: &'a Root,
+    pub pool: &'a ThreadPool,
+    pub options: &'a Options,
+    /// Saved shard indexes to load instead of parsing again, if enabled.
+    pub cache: Option<&'a DiskIndex>,
+}
+
 #[derive(Default)]
 pub(crate) struct LiveIndex {
     shards: Vec<LiveShard>,
@@ -595,26 +605,17 @@ impl LiveIndex {
 
     pub(crate) fn refresh(
         &mut self,
-        root: &Root,
+        context: Context<'_>,
         path: &Path,
         shards: &[Shard],
-        pool: &ThreadPool,
-        options: &Options,
         discover: bool,
     ) -> io::Result<Option<Dir>> {
-        self.refresh_cached(root, path, shards, pool, options, discover, None)
-    }
-
-    pub(crate) fn refresh_cached(
-        &mut self,
-        root: &Root,
-        path: &Path,
-        shards: &[Shard],
-        pool: &ThreadPool,
-        options: &Options,
-        discover: bool,
-        cache: Option<&DiskIndex>,
-    ) -> io::Result<Option<Dir>> {
+        let Context {
+            root,
+            pool,
+            options,
+            cache,
+        } = context;
         if shards.windows(2).any(|pair| pair[0].path >= pair[1].path) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1637,7 +1638,17 @@ mod tests {
             let shards = self.root.scan(Path::new(""), false).unwrap().events;
             let next = self
                 .index
-                .refresh(&self.root, Path::new(""), &shards, &self.pool, &self.options, true)
+                .refresh(
+                    Context {
+                        root: &self.root,
+                        pool: &self.pool,
+                        options: &self.options,
+                        cache: None,
+                    },
+                    Path::new(""),
+                    &shards,
+                    true,
+                )
                 .unwrap();
             if let Some(dir) = next {
                 self.dir = Some(dir);

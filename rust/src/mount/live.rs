@@ -104,14 +104,13 @@ impl Pending {
     fn load(&self, indexer: &Indexer) -> &Mutex<Option<(LiveIndex, Dir)>> {
         self.result.get_or_init(|| {
             let mut index = LiveIndex::default();
-            let result = match index.refresh(
-                &indexer.root,
-                &self.path,
-                &self.shards,
-                &indexer.pool,
-                &indexer.options,
-                true,
-            ) {
+            let context = view::Context {
+                root: &indexer.root,
+                pool: &indexer.pool,
+                options: &indexer.options,
+                cache: None,
+            };
+            let result = match index.refresh(context, &self.path, &self.shards, true) {
                 Ok(dir) => dir.map(|dir| (index, dir)),
                 Err(err) => {
                     log::warn!("prefetch {}: {err}", self.path.display());
@@ -486,17 +485,15 @@ impl State {
                 live_index = Some(index);
                 Ok(Some(dir))
             } else {
+                let context = view::Context {
+                    root: &indexer.root,
+                    pool: &indexer.pool,
+                    options: &indexer.options,
+                    cache: indexer.disk_index.as_ref(),
+                };
                 live_index
                     .get_or_insert_with(Default::default)
-                    .refresh_cached(
-                        &indexer.root,
-                        &path,
-                        &shards,
-                        &indexer.pool,
-                        &indexer.options,
-                        scanned,
-                        indexer.disk_index.as_ref(),
-                    )
+                    .refresh(context, &path, &shards, scanned)
             };
             let mut state = state.lock().unwrap();
             if state.tree.visible(ino).map(|node| node.owner) != Ok(owner) {

@@ -10,7 +10,7 @@ use crate::disk_index::DiskIndex;
 use crate::event::{self, cache};
 use crate::source::Root;
 use crate::table::Format;
-use crate::view::{self, Content, Dir, Entry, LiveIndex, NpyBody, Options, Span};
+use crate::view::{self, Content, Context, Dir, Entry, LiveIndex, NpyBody, Options, Span};
 
 /// Render an event file as given and with repaired framing, then read every file.
 pub fn render(data: &[u8]) {
@@ -187,7 +187,13 @@ impl Run {
         let root = self.root();
         let shards = self.shards(&root);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("pool");
-        live.refresh_cached(&root, Path::new(""), &shards, &pool, options, true, cache)
+        let context = Context {
+            root: &root,
+            pool: &pool,
+            options,
+            cache,
+        };
+        live.refresh(context, Path::new(""), &shards, true)
             .expect("refresh must degrade gracefully")
     }
 }
