@@ -66,7 +66,12 @@ uvx tboardfs SOURCE MOUNTPOINT
 
 Use `uv build` to build the pure Python wheel and source distribution without a C compiler. Use
 `scripts/build_wheels.sh [OUTDIR]` to also build the x86-64 Linux wheel, which bundles the static Rust mount. That
-script needs Rust 1.85 or later, and its default output directory is `dist`.
+script needs Rust 1.85 or later, and its default output directory is `dist`. `scripts/check_wheels.sh DIST` installs the
+built wheels and checks them.
+
+To release, set the new version in `pyproject.toml`, commit it, and push a tag with the same name, for example `0.4.4`.
+The release workflow then tests and builds the sdist and both wheels, publishes them to PyPI, and attaches them to a
+GitHub release.
 
 ## Experimental Rust Mount
 
