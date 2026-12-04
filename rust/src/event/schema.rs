@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use prost_reflect::{DescriptorPool, Kind, MessageDescriptor, Syntax};
 use quick_protobuf::{Error, Result};
 
-use super::{Wire, MAX_DEPTH};
+use super::{MAX_DEPTH, Wire};
 
 const EVENT: &str = "tboardfs.vendored.tensorboard.Event";
 

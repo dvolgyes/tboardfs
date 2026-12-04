@@ -623,7 +623,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(err.to_string(), "TFRecord at byte 0: payload checksum mismatch");
+        assert_eq!(
+            err.to_string(),
+            "TFRecord at byte 0: payload checksum mismatch"
+        );
     }
 
     #[test]

@@ -48,7 +48,12 @@ impl DiskIndex {
         Self::open_at(&base, source, mountpoint, max_bytes)
     }
 
-    pub(crate) fn open_at(base: &Path, source: &Path, mountpoint: &Path, max_bytes: u64) -> io::Result<Self> {
+    pub(crate) fn open_at(
+        base: &Path,
+        source: &Path,
+        mountpoint: &Path,
+        max_bytes: u64,
+    ) -> io::Result<Self> {
         if !base.is_absolute() || base.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(denied(
                 "cache base must be absolute and must not contain '..'",
@@ -148,11 +153,7 @@ impl DiskIndex {
         let mut header = [0; HEADER];
         file.read_exact(&mut header)?;
         if &footer != END || header != stream_header(key, source_len, source_mtime) {
-            return Err(self.reject(
-                &name,
-                &meta,
-                "disk index header or footer does not match",
-            ));
+            return Err(self.reject(&name, &meta, "disk index header or footer does not match"));
         }
         Ok(Some(Reader {
             file,

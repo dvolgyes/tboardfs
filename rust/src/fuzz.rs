@@ -17,23 +17,35 @@ pub fn render(data: &[u8]) {
     let options = options(data);
     for events in [data.to_vec(), reframe(data)] {
         let run = Run::new(&events);
-        flatten(&run.refresh(&mut LiveIndex::default(), None, &options).expect("first refresh"));
+        flatten(
+            &run.refresh(&mut LiveIndex::default(), None, &options)
+                .expect("first refresh"),
+        );
     }
 }
 
 /// Check that an append refresh gives the same tree as a fresh scan of the whole file.
 pub fn append(data: &[u8]) {
     let options = options(data);
-    let split = data.first().map_or(0, |&byte| data.len() * usize::from(byte) / 256);
+    let split = data
+        .first()
+        .map_or(0, |&byte| data.len() * usize::from(byte) / 256);
     for events in [data.to_vec(), reframe(data)] {
         let split = split.min(events.len());
         let run = Run::new(&events[..split]);
         let mut live = LiveIndex::default();
-        let first = run.refresh(&mut live, None, &options).expect("first refresh");
+        let first = run
+            .refresh(&mut live, None, &options)
+            .expect("first refresh");
         run.extend(&events[split..]);
         let appended = run.refresh(&mut live, None, &options).unwrap_or(first);
-        let fresh = run.refresh(&mut LiveIndex::default(), None, &options).expect("fresh refresh");
-        assert!(flatten(&appended) == flatten(&fresh), "append refresh differs from a fresh scan");
+        let fresh = run
+            .refresh(&mut LiveIndex::default(), None, &options)
+            .expect("fresh refresh");
+        assert!(
+            flatten(&appended) == flatten(&fresh),
+            "append refresh differs from a fresh scan"
+        );
     }
 }
 
@@ -67,18 +79,26 @@ pub fn disk_index(data: &[u8]) {
     let (program, events) = rest.split_at((3 * usize::from(count % 8)).min(rest.len()));
     let options = options(data);
     let run = Run::new(&reframe(events));
-    let expected = flatten(&run.refresh(&mut LiveIndex::default(), None, &options).expect("uncached refresh"));
+    let expected = flatten(
+        &run.refresh(&mut LiveIndex::default(), None, &options)
+            .expect("uncached refresh"),
+    );
     let index = run.index();
     let root = run.root();
     let shards = run.shards(&root);
     {
         let build = index.begin().expect("begin").expect("build lock");
         for shard in &shards {
-            view::warm_shard(&root.source(shard).expect("source"), &build, || Ok(())).expect("warm shard");
+            view::warm_shard(&root.source(shard).expect("source"), &build, || Ok(()))
+                .expect("warm shard");
         }
     }
     for path in run.cached() {
-        let file = File::options().read(true).write(true).open(&path).expect("open cache file");
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open cache file");
         let len = file.metadata().expect("cache metadata").len();
         for edit in program.chunks_exact(3) {
             let offset = u64::from(u16::from_le_bytes([edit[0], edit[1]])) % len.max(1);
@@ -87,13 +107,19 @@ pub fn disk_index(data: &[u8]) {
             } else {
                 let mut byte = [0];
                 if file.read_at(&mut byte, offset).expect("read cache byte") == 1 {
-                    file.write_all_at(&[byte[0] ^ edit[2]], offset).expect("write cache byte");
+                    file.write_all_at(&[byte[0] ^ edit[2]], offset)
+                        .expect("write cache byte");
                 }
             }
         }
     }
-    let cached = run.refresh(&mut LiveIndex::default(), Some(&index), &options).expect("cached refresh");
-    assert!(flatten(&cached) == expected, "damaged disk index changed the tree");
+    let cached = run
+        .refresh(&mut LiveIndex::default(), Some(&index), &options)
+        .expect("cached refresh");
+    assert!(
+        flatten(&cached) == expected,
+        "damaged disk index changed the tree"
+    );
 }
 
 fn options(data: &[u8]) -> Options {
@@ -116,7 +142,9 @@ fn reframe(data: &[u8]) -> Vec<u8> {
     while rest.len() >= 12 {
         let declared = u64::from_le_bytes(rest[..8].try_into().expect("eight bytes"));
         let body = &rest[12..];
-        let len = usize::try_from(declared).unwrap_or(usize::MAX).min(body.len());
+        let len = usize::try_from(declared)
+            .unwrap_or(usize::MAX)
+            .min(body.len());
         out.extend(frame(&body[..len]));
         rest = &body[(len + 4).min(body.len())..];
     }
@@ -172,8 +200,13 @@ impl Run {
     }
 
     fn index(&self) -> DiskIndex {
-        DiskIndex::open_at(&self.0.join("cache"), &self.0.join("run"), &self.0.join("mount"), 1 << 30)
-            .expect("open disk index")
+        DiskIndex::open_at(
+            &self.0.join("cache"),
+            &self.0.join("run"),
+            &self.0.join("mount"),
+            1 << 30,
+        )
+        .expect("open disk index")
     }
 
     fn cached(&self) -> Vec<PathBuf> {
@@ -183,10 +216,18 @@ impl Run {
             .collect()
     }
 
-    fn refresh(&self, live: &mut LiveIndex, cache: Option<&DiskIndex>, options: &Options) -> Option<Dir> {
+    fn refresh(
+        &self,
+        live: &mut LiveIndex,
+        cache: Option<&DiskIndex>,
+        options: &Options,
+    ) -> Option<Dir> {
         let root = self.root();
         let shards = self.shards(&root);
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("pool");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("pool");
         let context = Context {
             root: &root,
             pool: &pool,
@@ -247,6 +288,8 @@ fn read(content: &Content) -> Vec<u8> {
 
 fn spanned(span: &Span) -> Vec<u8> {
     let mut bytes = vec![0; usize::try_from(span.len).expect("span fits memory")];
-    span.source.read(&mut bytes, span.offset).expect("span is readable");
+    span.source
+        .read(&mut bytes, span.offset)
+        .expect("span is readable");
     bytes
 }

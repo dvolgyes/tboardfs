@@ -704,14 +704,18 @@ impl LiveIndex {
                 checkpoint,
                 first,
             };
-            let cached = cache
-                .filter(|_| start == 0)
-                .and_then(|cache| cache.load(&saved.source).unwrap_or_else(|err| {
+            let cached = cache.filter(|_| start == 0).and_then(|cache| {
+                cache.load(&saved.source).unwrap_or_else(|err| {
                     log::warn!("reading disk index for {}: {err}", shard.path.display());
                     None
-                }));
-            index_shard(&mut saved, ordinal, pool, options, &mut index, start, cached)
-                .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", shard.path.display())))?;
+                })
+            });
+            index_shard(
+                &mut saved, ordinal, pool, options, &mut index, start, cached,
+            )
+            .map_err(|err| {
+                io::Error::new(err.kind(), format!("{}: {err}", shard.path.display()))
+            })?;
             if ordinal < state.len() {
                 state[ordinal] = saved;
             } else {
@@ -1004,296 +1008,333 @@ fn index_shard(
     let digits = options.step_digits;
     let profiles = OnceCell::new();
     let scan = record::scan_from(&source.file, start, source.len, |batch| {
-        let mut consume = |(frame, event): (record::Frame<'_>, Result<event::Event<'_>, event::Failure>)| {
-                let event = match event {
-                    Ok(event) => index.metadata.resolve(frame.data, event),
-                    Err(event::Failure::Skipped(err)) => Err(err),
-                    Err(event::Failure::Invalid(err)) => {
-                        let reason = "the record is not a valid Event protobuf";
-                        log::debug!("{}: {reason} at byte {}: {err}", shard.path.display(), frame.offset);
-                        corrupt = Some((frame.offset, reason));
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
-                    }
-                };
-                let event = match event {
-                    Ok(event) => Some(event),
-                    Err(err) => {
-                        log::warn!(
-                            "{}: skipping the record at byte {}: {err}",
-                            shard.path.display(),
-                            frame.offset
-                        );
-                        None
-                    }
-                };
-                *checkpoint = Some(frame.checkpoint());
-                if let Some(name) = &name {
-                    index.dir.dir("raw".into()).dir(name.clone()).file(
-                        format!("{:020}.tfrecord", frame.offset),
-                        Content::Span(Span {
-                            source: source.clone(),
-                            offset: frame.offset,
-                            len: frame.data.len() as u64 + 16,
-                        }),
+        let mut consume = |(frame, event): (
+            record::Frame<'_>,
+            Result<event::Event<'_>, event::Failure>,
+        )| {
+            let event = match event {
+                Ok(event) => index.metadata.resolve(frame.data, event),
+                Err(event::Failure::Skipped(err)) => Err(err),
+                Err(event::Failure::Invalid(err)) => {
+                    let reason = "the record is not a valid Event protobuf";
+                    log::debug!(
+                        "{}: {reason} at byte {}: {err}",
+                        shard.path.display(),
+                        frame.offset
                     );
+                    corrupt = Some((frame.offset, reason));
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
                 }
-                let Some(event) = event else {
-                    return Ok(());
-                };
-                let step = event.step;
-                match event.control {
-                    Some(event::Control::Version(version)) => index.version = version,
-                    Some(event::Control::Start) if index.version >= 2.0 => {
-                        index.purge(step, shard_id);
+            };
+            let event = match event {
+                Ok(event) => Some(event),
+                Err(err) => {
+                    log::warn!(
+                        "{}: skipping the record at byte {}: {err}",
+                        shard.path.display(),
+                        frame.offset
+                    );
+                    None
+                }
+            };
+            *checkpoint = Some(frame.checkpoint());
+            if let Some(name) = &name {
+                index.dir.dir("raw".into()).dir(name.clone()).file(
+                    format!("{:020}.tfrecord", frame.offset),
+                    Content::Span(Span {
+                        source: source.clone(),
+                        offset: frame.offset,
+                        len: frame.data.len() as u64 + 16,
+                    }),
+                );
+            }
+            let Some(event) = event else {
+                return Ok(());
+            };
+            let step = event.step;
+            match event.control {
+                Some(event::Control::Version(version)) => index.version = version,
+                Some(event::Control::Start) if index.version >= 2.0 => {
+                    index.purge(step, shard_id);
+                }
+                _ => {}
+            }
+            let time = event.wall_time;
+            let step_stem = OnceCell::new();
+            let stem = || {
+                step_stem
+                    .get_or_init(|| format!("{step:0digits$}"))
+                    .as_str()
+            };
+            if first.is_none() && event.has_values {
+                *first = Some(time);
+            }
+            let multiple = event.items.len() > 1;
+            let mut media_names = std::collections::BTreeSet::new();
+            let mut graph_names = std::collections::BTreeSet::new();
+            for item in event.items {
+                match item {
+                    Item::Graph { meta, data } => {
+                        let files = if meta {
+                            &mut index.meta_graphs
+                        } else {
+                            &mut index.graphs
+                        };
+                        files.push((Span::payload(source, &frame, data), time));
                     }
-                    _ => {}
-                }
-                let time = event.wall_time;
-                let step_stem = OnceCell::new();
-                let stem = || step_stem.get_or_init(|| format!("{step:0digits$}")).as_str();
-                if first.is_none() && event.has_values {
-                    *first = Some(time);
-                }
-                let multiple = event.items.len() > 1;
-                let mut media_names = std::collections::BTreeSet::new();
-                let mut graph_names = std::collections::BTreeSet::new();
-                for item in event.items {
-                    match item {
-                        Item::Graph { meta, data } => {
-                            let files = if meta {
-                                &mut index.meta_graphs
-                            } else {
-                                &mut index.graphs
-                            };
-                            files.push((Span::payload(source, &frame, data), time));
-                        }
-                        Item::GraphSummary {
-                            kind,
-                            tag,
-                            data,
-                            value_ordinal,
-                        } if supported_tag(tag) => {
-                            let (native, graph_ext, graph, profile) = match kind {
-                                GraphKind::Keras => ("json", "conceptual.pb", keras_graph::conceptual(data), None),
-                                GraphKind::Run { graph, profile } => {
-                                    let renderer = profiles.get_or_init(run_metadata::Renderer::new);
-                                    let (graph, profile) = renderer.render(data, graph, profile);
-                                    ("run_metadata.pb", "pb", graph, profile)
-                                }
-                            };
-                            let dir = index.dir.dir("graphs".into()).step_tag(tag, &mut index.names);
-                            let native_name = if graph_names.insert((tag, step, native)) {
-                                format!("{}.{native}", stem())
-                            } else {
-                                format!("{}_v{value_ordinal}.{native}", stem())
-                            };
-                            let span = Span::payload(source, &frame, data);
-                            dir.step_file(native_name, Content::Span(span), true, step, time);
-                            for (ext, bytes) in [(graph_ext, graph), ("run_metadata.pbtxt", profile)] {
-                                if let Some(bytes) = bytes {
-                                    dir.step_file(format!("{}.{ext}", stem()), Content::Derived(source.clone(), Arc::new(bytes)), true, step, time);
-                                }
+                    Item::GraphSummary {
+                        kind,
+                        tag,
+                        data,
+                        value_ordinal,
+                    } if supported_tag(tag) => {
+                        let (native, graph_ext, graph, profile) = match kind {
+                            GraphKind::Keras => {
+                                ("json", "conceptual.pb", keras_graph::conceptual(data), None)
                             }
-                        }
-                        Item::Scalar {
-                            tag,
-                            value,
-                            dtype,
-                            narrow,
-                        } if supported_tag(tag) => {
-                            let row = Row {
-                                step,
-                                time,
-                                relative: time - first.unwrap_or(f64::NAN),
-                                value,
-                                narrow,
-                            };
-                            if let Some(rows) = index.scalars.get_mut(tag) {
-                                rows.push(row, dtype, shard_id);
-                            } else {
-                                index.scalars.insert(tag.to_owned(), Series::new(row, dtype, shard_id));
+                            GraphKind::Run { graph, profile } => {
+                                let renderer = profiles.get_or_init(run_metadata::Renderer::new);
+                                let (graph, profile) = renderer.render(data, graph, profile);
+                                ("run_metadata.pb", "pb", graph, profile)
                             }
-                        }
-                        Item::Media {
-                            kind,
-                            tag,
-                            data,
-                            sample,
-                            value_ordinal,
-                        } if supported_tag(tag) => {
-                            let (tab, ext) = if let Media::Embedded { packed_float } = kind {
-                                let Some(ext) = embedded_ext(data, packed_float) else {
-                                    continue;
-                                };
-                                ("tensors", ext)
-                            } else {
-                                let ext = media_ext(data);
-                                let tab = match kind {
-                                    Media::Image if ext != "gif" => "images",
-                                    Media::Audio => "audio",
-                                    _ => "videos",
-                                };
-                                (tab, ext)
-                            };
-                            let mut name = format!("{step:0digits$}");
-                            let suffix = sample.map(|(sample, count)| {
-                                (
-                                    sample,
-                                    (count - 1).checked_ilog10().unwrap_or(0) as usize + 1,
-                                )
-                            });
-                            if let Some((sample, width)) = suffix {
-                                write!(name, "_{sample:0width$}").expect("formatting a string");
-                            }
-                            if multiple && !media_names.insert((tab, tag, suffix, ext)) {
-                                write!(name, "_v{value_ordinal}").expect("formatting a string");
-                            }
-                            write!(name, ".{ext}").expect("formatting a string");
-                            let span = Span::payload(source, &frame, data);
-                            if matches!(kind, Media::Embedded { .. }) {
-                                let files = if let Some(files) = index.embedded.get_mut(tag) {
-                                    files
-                                } else {
-                                    index.embedded.entry(tag.to_owned()).or_default()
-                                };
-                                files.insert(name, (step, span, time));
-                            } else {
-                                index.dir.dir(tab.into()).step_tag(tag, &mut index.names).step_file(
-                                    name,
-                                    Content::Span(span),
+                        };
+                        let dir = index
+                            .dir
+                            .dir("graphs".into())
+                            .step_tag(tag, &mut index.names);
+                        let native_name = if graph_names.insert((tag, step, native)) {
+                            format!("{}.{native}", stem())
+                        } else {
+                            format!("{}_v{value_ordinal}.{native}", stem())
+                        };
+                        let span = Span::payload(source, &frame, data);
+                        dir.step_file(native_name, Content::Span(span), true, step, time);
+                        for (ext, bytes) in [(graph_ext, graph), ("run_metadata.pbtxt", profile)] {
+                            if let Some(bytes) = bytes {
+                                dir.step_file(
+                                    format!("{}.{ext}", stem()),
+                                    Content::Derived(source.clone(), Arc::new(bytes)),
                                     true,
                                     step,
                                     time,
                                 );
                             }
                         }
-                        Item::Histogram {
-                            tag,
-                            buckets,
+                    }
+                    Item::Scalar {
+                        tag,
+                        value,
+                        dtype,
+                        narrow,
+                    } if supported_tag(tag) => {
+                        let row = Row {
+                            step,
+                            time,
+                            relative: time - first.unwrap_or(f64::NAN),
+                            value,
                             narrow,
-                        } if !buckets.is_empty() && supported_tag(tag) => {
-                            let observation = Observation {
-                                buckets,
-                                time,
-                                relative: time - first.unwrap_or(f64::NAN),
-                                source: Precision::widened(u32::from(narrow)),
+                        };
+                        if let Some(rows) = index.scalars.get_mut(tag) {
+                            rows.push(row, dtype, shard_id);
+                        } else {
+                            index
+                                .scalars
+                                .insert(tag.to_owned(), Series::new(row, dtype, shard_id));
+                        }
+                    }
+                    Item::Media {
+                        kind,
+                        tag,
+                        data,
+                        sample,
+                        value_ordinal,
+                    } if supported_tag(tag) => {
+                        let (tab, ext) = if let Media::Embedded { packed_float } = kind {
+                            let Some(ext) = embedded_ext(data, packed_float) else {
+                                continue;
                             };
-                            let steps = if let Some(steps) = index.histograms.get_mut(tag) {
-                                steps
+                            ("tensors", ext)
+                        } else {
+                            let ext = media_ext(data);
+                            let tab = match kind {
+                                Media::Image if ext != "gif" => "images",
+                                Media::Audio => "audio",
+                                _ => "videos",
+                            };
+                            (tab, ext)
+                        };
+                        let mut name = format!("{step:0digits$}");
+                        let suffix = sample.map(|(sample, count)| {
+                            (
+                                sample,
+                                (count - 1).checked_ilog10().unwrap_or(0) as usize + 1,
+                            )
+                        });
+                        if let Some((sample, width)) = suffix {
+                            write!(name, "_{sample:0width$}").expect("formatting a string");
+                        }
+                        if multiple && !media_names.insert((tab, tag, suffix, ext)) {
+                            write!(name, "_v{value_ordinal}").expect("formatting a string");
+                        }
+                        write!(name, ".{ext}").expect("formatting a string");
+                        let span = Span::payload(source, &frame, data);
+                        if matches!(kind, Media::Embedded { .. }) {
+                            let files = if let Some(files) = index.embedded.get_mut(tag) {
+                                files
                             } else {
-                                index.histograms.entry(tag.to_owned()).or_default()
+                                index.embedded.entry(tag.to_owned()).or_default()
                             };
-                            steps.entry(step).or_default().push(observation);
-                            let shards = index.hist_mtimes.entry(tag.to_owned()).or_default();
-                            match shards.get_mut(&shard_id) {
-                                Some((min_step, latest)) => {
-                                    *min_step = (*min_step).min(step);
-                                    *latest = time;
-                                }
-                                None => {
-                                    shards.insert(shard_id, (step, time));
-                                }
+                            files.insert(name, (step, span, time));
+                        } else {
+                            index
+                                .dir
+                                .dir(tab.into())
+                                .step_tag(tag, &mut index.names)
+                                .step_file(name, Content::Span(span), true, step, time);
+                        }
+                    }
+                    Item::Histogram {
+                        tag,
+                        buckets,
+                        narrow,
+                    } if !buckets.is_empty() && supported_tag(tag) => {
+                        let observation = Observation {
+                            buckets,
+                            time,
+                            relative: time - first.unwrap_or(f64::NAN),
+                            source: Precision::widened(u32::from(narrow)),
+                        };
+                        let steps = if let Some(steps) = index.histograms.get_mut(tag) {
+                            steps
+                        } else {
+                            index.histograms.entry(tag.to_owned()).or_default()
+                        };
+                        steps.entry(step).or_default().push(observation);
+                        let shards = index.hist_mtimes.entry(tag.to_owned()).or_default();
+                        match shards.get_mut(&shard_id) {
+                            Some((min_step, latest)) => {
+                                *min_step = (*min_step).min(step);
+                                *latest = time;
+                            }
+                            None => {
+                                shards.insert(shard_id, (step, time));
                             }
                         }
-                        Item::PrCurve { tag, array } if supported_tag(tag) => {
-                            let dir = index.dir.dir("pr_curves".into()).step_tag(tag, &mut index.names);
-                            for (format, bytes) in pr_curve::render(&array)? {
-                                dir.step_bytes(stem(), format.ext(), bytes, step, time);
-                            }
-                            if options.pr_curve_npy {
-                                dir.step_bytes(stem(), "npy", array.npy()?, step, time);
-                            }
+                    }
+                    Item::PrCurve { tag, array } if supported_tag(tag) => {
+                        let dir = index
+                            .dir
+                            .dir("pr_curves".into())
+                            .step_tag(tag, &mut index.names);
+                        for (format, bytes) in pr_curve::render(&array)? {
+                            dir.step_bytes(stem(), format.ext(), bytes, step, time);
                         }
-                        Item::Tensor { tag, array } if supported_tag(tag) => {
-                            let json = tensor::json(&array)?;
-                            let header = array.npy_header()?;
-                            let body = match array.into_bytes() {
-                                Cow::Borrowed(data) if !data.is_empty() => {
-                                    NpyBody::Span(Span::payload(source, &frame, data))
-                                }
-                                data => NpyBody::Bytes(Arc::new(data.into_owned())),
-                            };
-                            let dir = index.dir.dir("tensors".into()).step_tag(tag, &mut index.names);
-                            if let Some(json) = json {
-                                dir.step_bytes(stem(), "json", json, step, time);
-                            } else {
-                                log::warn!("tensor {tag:?} at step {step} exceeds the nested JSON array limit");
+                        if options.pr_curve_npy {
+                            dir.step_bytes(stem(), "npy", array.npy()?, step, time);
+                        }
+                    }
+                    Item::Tensor { tag, array } if supported_tag(tag) => {
+                        let json = tensor::json(&array)?;
+                        let header = array.npy_header()?;
+                        let body = match array.into_bytes() {
+                            Cow::Borrowed(data) if !data.is_empty() => {
+                                NpyBody::Span(Span::payload(source, &frame, data))
                             }
-                            dir.step_file(
-                                format!("{}.npy", stem()),
-                                Content::Npy(Arc::new(Npy { header: Arc::new(header), body })),
-                                true,
-                                step,
-                                time,
+                            data => NpyBody::Bytes(Arc::new(data.into_owned())),
+                        };
+                        let dir = index
+                            .dir
+                            .dir("tensors".into())
+                            .step_tag(tag, &mut index.names);
+                        if let Some(json) = json {
+                            dir.step_bytes(stem(), "json", json, step, time);
+                        } else {
+                            log::warn!(
+                                "tensor {tag:?} at step {step} exceeds the nested JSON array limit"
                             );
                         }
-                        Item::Strings { tag, kind, array } if supported_tag(tag) => {
-                            let tab = match kind {
-                                TextKind::Text => "text",
-                                TextKind::Tensor => "tensors",
-                                TextKind::PrCurve => "pr_curves",
-                            };
-                            let dir = index.dir.dir(tab.into()).step_tag(tag, &mut index.names);
-                            match kind {
-                                TextKind::PrCurve => {
-                                    for (format, bytes) in pr_curve::render_strings(&array)? {
-                                        dir.step_bytes(stem(), format.ext(), bytes, step, time);
-                                    }
-                                    if options.pr_curve_npy {
-                                        dir.step_bytes(stem(), "npy", array.npy()?, step, time);
+                        dir.step_file(
+                            format!("{}.npy", stem()),
+                            Content::Npy(Arc::new(Npy {
+                                header: Arc::new(header),
+                                body,
+                            })),
+                            true,
+                            step,
+                            time,
+                        );
+                    }
+                    Item::Strings { tag, kind, array } if supported_tag(tag) => {
+                        let tab = match kind {
+                            TextKind::Text => "text",
+                            TextKind::Tensor => "tensors",
+                            TextKind::PrCurve => "pr_curves",
+                        };
+                        let dir = index.dir.dir(tab.into()).step_tag(tag, &mut index.names);
+                        match kind {
+                            TextKind::PrCurve => {
+                                for (format, bytes) in pr_curve::render_strings(&array)? {
+                                    dir.step_bytes(stem(), format.ext(), bytes, step, time);
+                                }
+                                if options.pr_curve_npy {
+                                    dir.step_bytes(stem(), "npy", array.npy()?, step, time);
+                                }
+                            }
+                            TextKind::Text | TextKind::Tensor => {
+                                if matches!(kind, TextKind::Tensor) || array.len() > 1 {
+                                    let json = tensor::json_array(
+                                        &array.dtype(),
+                                        array.shape(),
+                                        array.len(),
+                                        |i| Cell::Text(array.cell(i)),
+                                    )?;
+                                    if let Some(json) = json {
+                                        dir.step_bytes(stem(), "json", json, step, time);
                                     }
                                 }
-                                TextKind::Text | TextKind::Tensor => {
-                                    if matches!(kind, TextKind::Tensor) || array.len() > 1 {
-                                        let json = tensor::json_array(
-                                            &array.dtype(),
-                                            array.shape(),
-                                            array.len(),
-                                            |i| Cell::Text(array.cell(i)),
-                                        )?;
-                                        if let Some(json) = json {
-                                            dir.step_bytes(stem(), "json", json, step, time);
-                                        }
-                                    }
-                                    if matches!(kind, TextKind::Text) {
-                                        dir.step_bytes(stem(), "txt", array.markdown(), step, time);
-                                    } else {
-                                        dir.step_bytes(stem(), "npy", array.npy()?, step, time);
-                                    }
+                                if matches!(kind, TextKind::Text) {
+                                    dir.step_bytes(stem(), "txt", array.markdown(), step, time);
+                                } else {
+                                    dir.step_bytes(stem(), "npy", array.npy()?, step, time);
                                 }
                             }
                         }
-                        Item::Mesh { tag, part, array } if supported_tag(&tag) => {
-                            let (group, modified) = index
-                                .meshes
-                                .entry((tag, step))
-                                .or_insert_with(|| (Arc::default(), time));
-                            *modified = newer(*modified, time);
-                            Arc::make_mut(group).push(part, array.into_owned());
-                        }
-                        Item::Hparams(content) => index.hparams.add(step, time, content.as_ref()),
-                        Item::Layout(layout) => index.layout(step, layout, time),
-                        Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
-                            let tab = event::plugin_tab(&plugin);
-                            let plugin = (tab == "plugins")
-                                .then(|| plugin.into_owned());
-                            index.fallbacks.insert((tab, plugin, tag.to_owned(), step), (json, time));
-                        }
-                        _ => {}
                     }
+                    Item::Mesh { tag, part, array } if supported_tag(&tag) => {
+                        let (group, modified) = index
+                            .meshes
+                            .entry((tag, step))
+                            .or_insert_with(|| (Arc::default(), time));
+                        *modified = newer(*modified, time);
+                        Arc::make_mut(group).push(part, array.into_owned());
+                    }
+                    Item::Hparams(content) => index.hparams.add(step, time, content.as_ref()),
+                    Item::Layout(layout) => index.layout(step, layout, time),
+                    Item::Fallback { tag, plugin, json } if supported_tag(tag) => {
+                        let tab = event::plugin_tab(&plugin);
+                        let plugin = (tab == "plugins").then(|| plugin.into_owned());
+                        index
+                            .fallbacks
+                            .insert((tab, plugin, tag.to_owned(), step), (json, time));
+                    }
+                    _ => {}
                 }
-                Ok(())
+            }
+            Ok(())
         };
         if cached.is_some() {
             batch.replay(|frame| {
-                let entry = cached.as_mut().map(|reader| {
-                    reader.read(frame.offset, frame.data.len(), frame.crc())
-                });
+                let entry = cached
+                    .as_mut()
+                    .map(|reader| reader.read(frame.offset, frame.data.len(), frame.crc()));
                 let event = match entry {
                     Some(Ok(Some(bytes))) => event::cache::decode(frame.data, bytes)
                         .map_or_else(|| event::decode(frame.data), Ok),
                     Some(Err(err)) => {
-                        log::warn!("removing damaged disk index for {}: {err}", shard.path.display());
+                        log::warn!(
+                            "removing damaged disk index for {}: {err}",
+                            shard.path.display()
+                        );
                         if let Some(Err(err)) = cached.take().map(Reader::discard) {
                             log::warn!("removing disk index for {}: {err}", shard.path.display());
                         }
@@ -1304,10 +1345,14 @@ fn index_shard(
                 consume((frame, event))
             })
         } else {
-            batch.decode(pool, |frame| {
-                let event = event::decode(frame.data);
-                Ok((frame, event))
-            }, consume)
+            batch.decode(
+                pool,
+                |frame| {
+                    let event = event::decode(frame.data);
+                    Ok((frame, event))
+                },
+                consume,
+            )
         }
     });
     let damage = match (scan, corrupt) {
@@ -1585,8 +1630,14 @@ mod tests {
         ("checkpoint_path", b"\x10\x02\x3a\x03\x12\x01\xff"),
         ("source_writer", b"\x10\x02\x52\x03\x0a\x01\xff"),
         ("tagged_tag", b"\x10\x02\x42\x03\x0a\x01\xff"),
-        ("audio_content_type", b"\x10\x02\x2a\x07\x0a\x05\x32\x03\x2a\x01\xff"),
-        ("resource_device", b"\x10\x02\x2a\x0b\x0a\x09\x42\x07\x08\x14\x72\x03\x0a\x01\xff"),
+        (
+            "audio_content_type",
+            b"\x10\x02\x2a\x07\x0a\x05\x32\x03\x2a\x01\xff",
+        ),
+        (
+            "resource_device",
+            b"\x10\x02\x2a\x0b\x0a\x09\x42\x07\x08\x14\x72\x03\x0a\x01\xff",
+        ),
         ("surrogate", b"\x10\x02\x32\x05\x12\x03\xed\xa0\x80"),
         ("overlong", b"\x10\x02\x32\x04\x12\x02\xc0\x80"),
     ];
@@ -1616,7 +1667,10 @@ mod tests {
             Self {
                 temp,
                 root,
-                pool: rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                pool: rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap(),
                 options: Options {
                     raw: false,
                     scalars: vec![Format::Tsv, Format::Json],
@@ -1768,7 +1822,10 @@ mod tests {
         let dir = render(&bytes);
         assert!(has(&dir, "before"));
         assert!(!has(&dir, "after"));
-        assert_eq!(warning(&dir), Some(expected(44, "length checksum mismatch")));
+        assert_eq!(
+            warning(&dir),
+            Some(expected(44, "length checksum mismatch"))
+        );
     }
 
     const COUNT: usize = 65_537;
@@ -1975,13 +2032,19 @@ mod tests {
             Some(expected(44, "length checksum mismatch"))
         );
 
-        let file = fs::OpenOptions::new().write(true).open(live.path()).unwrap();
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(live.path())
+            .unwrap();
         file.write_all_at(&middle, before.len() as u64).unwrap();
         let dir = live.refresh();
         assert!(has(dir, "before") && has(dir, "middle"));
         assert_eq!(warning(dir), None);
 
-        let mut file = fs::OpenOptions::new().append(true).open(live.path()).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(live.path())
+            .unwrap();
         std::io::Write::write_all(&mut file, &scalar("after", 3)).unwrap();
         let dir = live.refresh();
         assert!(has(dir, "middle") && has(dir, "after"));
