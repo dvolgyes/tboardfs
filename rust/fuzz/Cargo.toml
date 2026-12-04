@@ -1,0 +1,42 @@
+[package]
+name = "tboardfs-rust-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tboardfs-rust = { path = ".." }
+
+[workspace]
+
+[[bin]]
+name = "render"
+path = "fuzz_targets/render.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "append"
+path = "fuzz_targets/append.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "projection"
+path = "fuzz_targets/projection.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disk_index"
+path = "fuzz_targets/disk_index.rs"
+test = false
+doc = false
+bench = false

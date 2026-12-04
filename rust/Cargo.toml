@@ -36,3 +36,6 @@ codegen-units = 1
 inherits = "release"
 debug = 1
 strip = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
