@@ -236,3 +236,4 @@ __marimo__/
 test-logs/
 mnt/
 .pre-commit-local-config.d/
+/tboardfs/bin/

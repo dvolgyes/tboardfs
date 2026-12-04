@@ -47,7 +47,7 @@ include = ["tboardfs", "tboardfs.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-tboardfs = ["py.typed", "llms.txt"]
+tboardfs = ["py.typed", "llms.txt", "bin/tboardfs-rust"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

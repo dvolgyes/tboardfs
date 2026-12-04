@@ -64,11 +64,14 @@ Run tboardfs directly with uv:
 uvx tboardfs SOURCE MOUNTPOINT
 ```
 
-Use `uv build` to build the pure Python wheel and source distribution without a C compiler.
+Use `uv build` to build the pure Python wheel and source distribution without a C compiler. Use
+`scripts/build_wheels.sh [OUTDIR]` to also build the x86-64 Linux wheel, which bundles the static Rust mount. That
+script needs Rust 1.85 or later, and its default output directory is `dist`.
 
 ## Experimental Rust Mount
 
-`tboardfs-rust` is the separate, accelerated Linux mount and is not part of the Python distribution.
+`tboardfs-rust` is the accelerated Linux mount. The x86-64 Linux wheel bundles it, for both glibc and musl systems.
+Other platforms install the pure Python wheel, which has only the Python mount.
 
 Build it from the repository with Rust 1.85 or later:
 
