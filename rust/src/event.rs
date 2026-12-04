@@ -981,7 +981,7 @@ fn value<'a>(
                 json,
             });
         } else {
-            eprintln!("tboardfs-rust: packed tensor {name:?} exceeds the event export limit");
+            log::warn!("packed tensor {name:?} exceeds the event export limit");
         }
     }
     Ok(())

@@ -1,4 +1,5 @@
 mod custom_scalars;
+mod detach;
 mod disk_index;
 mod embedded_archive;
 mod embedded_native;
@@ -7,6 +8,7 @@ mod graph_proto;
 mod histogram;
 mod hparams;
 mod keras_graph;
+mod logging;
 mod mesh;
 mod mount;
 mod name;
@@ -31,6 +33,8 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 
+use crate::detach::Detached;
+use crate::logging::LogLevel;
 use crate::table::Format;
 
 #[derive(Clone)]
@@ -60,7 +64,7 @@ impl FromStr for Formats {
 #[derive(Parser)]
 #[command(
     version,
-    about = "Mount a read-only snapshot of TensorBoard logs (Linux, foreground)"
+    about = "Mount a read-only snapshot of TensorBoard logs (Linux)"
 )]
 struct Args {
     source: PathBuf,
@@ -122,6 +126,42 @@ struct Args {
     refresh_age_seconds: ScanAge,
     #[arg(long, default_value = "120", value_parser = check_age, help = "Seconds between checks of known logfiles")]
     source_check_seconds: Duration,
+    #[arg(
+        long,
+        value_name = "MB",
+        help = "Accepted for the Python mount; rendered files stay in the Rust tree"
+    )]
+    cache_size_mb: Option<u64>,
+    #[arg(
+        long,
+        overrides_with = "background",
+        help = "Stay attached to the terminal"
+    )]
+    foreground: bool,
+    #[arg(
+        long,
+        overrides_with = "foreground",
+        help = "Detach once the mount is ready (default)"
+    )]
+    background: bool,
+    #[arg(
+        long,
+        overrides_with = "user_owner",
+        help = "Show root as the owner of every file and directory (default)"
+    )]
+    root_owner: bool,
+    #[arg(
+        long,
+        overrides_with = "root_owner",
+        help = "Show the mounting user as the owner"
+    )]
+    user_owner: bool,
+    #[arg(long, value_name = "FILE", help = "Append diagnostics to FILE")]
+    logfile: Option<PathBuf>,
+    #[arg(short, long, help = "Hide the disk index recommendation")]
+    quiet: bool,
+    #[arg(long, value_enum, ignore_case = true, default_value_t = LogLevel::Info)]
+    loglevel: LogLevel,
 }
 
 #[derive(Clone)]
@@ -143,7 +183,14 @@ fn check_age(value: &str) -> Result<Duration, String> {
         .ok_or_else(|| "expected a finite, nonnegative number of seconds".into())
 }
 
-fn run(args: Args) -> io::Result<()> {
+fn start(args: Args, detached: &mut Option<Detached>) -> io::Result<()> {
+    if !args.foreground {
+        *detached = Some(detach::detach()?);
+    }
+    run(args, || detached.as_mut().map_or(Ok(()), Detached::ready))
+}
+
+fn run(args: Args, ready: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let source = args.source.canonicalize()?;
     let mountpoint = args.mountpoint.canonicalize()?;
     if source.starts_with(&mountpoint) || mountpoint.starts_with(&source) {
@@ -158,6 +205,7 @@ fn run(args: Args) -> io::Result<()> {
             "mount point must be empty",
         ));
     }
+    log::info!("mounting {} at {}", source.display(), mountpoint.display());
     let mut root = source::Root::new(&source, &mountpoint)?;
     let disk_index = if args.disk_index {
         let cache = disk_index::DiskIndex::open(
@@ -190,23 +238,110 @@ fn run(args: Args) -> io::Result<()> {
         scan: args.refresh_age_seconds.0,
         check: args.source_check_seconds,
     };
-    mount::mount(
-        root,
-        &mountpoint,
-        args.index_workers.into(),
+    let owner = if args.user_owner {
+        (
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        )
+    } else {
+        (0, 0)
+    };
+    let settings = mount::Settings {
+        workers: args.index_workers.into(),
         options,
         refresh,
-        !args.no_passthrough,
-        disk_index,
-    )
+        passthrough: !args.no_passthrough,
+        owner,
+    };
+    mount::mount(root, &mountpoint, settings, disk_index, ready)
 }
 
 fn main() -> ExitCode {
-    match run(Args::parse()) {
+    let args = Args::parse();
+    if let Err(err) = logging::init(args.loglevel, args.logfile.as_deref(), args.foreground) {
+        eprintln!("tboardfs-rust: {err}");
+        return ExitCode::FAILURE;
+    }
+    if args.cache_size_mb.is_some() {
+        log::warn!(
+            "--cache-size-mb has no effect: the Rust mount keeps rendered files in its tree"
+        );
+    }
+    if !args.disk_index && !args.quiet {
+        log::info!(
+            target: logging::NOTICE,
+            "Use --disk-index to reuse verified indexes and significantly speed up indexing on later mounts."
+        );
+    }
+    let mut detached = None;
+    match start(args, &mut detached) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("tboardfs-rust: {err}");
+            if log::log_enabled!(log::Level::Error) {
+                log::error!("{err}");
+            } else {
+                eprintln!("tboardfs-rust: {err}");
+            }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::{Args, LogLevel};
+
+    fn parse(options: &[&str]) -> Args {
+        let words = ["tboardfs-rust"]
+            .iter()
+            .chain(options)
+            .chain(&["src", "mnt"]);
+        Args::try_parse_from(words).expect("valid arguments")
+    }
+
+    #[test]
+    fn defaults_match_the_python_mount() {
+        let args = parse(&[]);
+        assert!(!args.foreground);
+        assert!(!args.user_owner);
+        assert!(!args.quiet);
+        assert!(args.logfile.is_none() && args.cache_size_mb.is_none());
+        assert!(matches!(args.loglevel, LogLevel::Info));
+    }
+
+    #[test]
+    fn last_mode_and_owner_flags_win() {
+        let args = parse(&[
+            "--background",
+            "--foreground",
+            "--root-owner",
+            "--user-owner",
+        ]);
+        assert!(args.foreground && args.user_owner);
+        let args = parse(&[
+            "--foreground",
+            "--background",
+            "--user-owner",
+            "--root-owner",
+        ]);
+        assert!(!args.foreground && !args.user_owner);
+    }
+
+    #[test]
+    fn python_logging_and_cache_options_parse() {
+        let args = parse(&[
+            "--cache-size-mb",
+            "0",
+            "--logfile",
+            "mount.log",
+            "-q",
+            "--loglevel",
+            "WARNING",
+        ]);
+        assert_eq!(args.cache_size_mb, Some(0));
+        assert!(args.quiet);
+        assert!(matches!(args.loglevel, LogLevel::Warning));
     }
 }

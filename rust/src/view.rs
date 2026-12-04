@@ -696,7 +696,7 @@ impl LiveIndex {
             let cached = cache
                 .filter(|_| start == 0)
                 .and_then(|cache| cache.load(&saved.source).unwrap_or_else(|err| {
-                    eprintln!("tboardfs-rust: reading disk index for {}: {err}", shard.path.display());
+                    log::warn!("reading disk index for {}: {err}", shard.path.display());
                     None
                 }));
             index_shard(&mut saved, ordinal, pool, options, &mut index, start, cached)
@@ -795,7 +795,7 @@ fn render(options: &Options, index: &Index, assets: &sidecars::Assets) -> io::Re
                 }
             }
             Ok(_) => {}
-            Err(err) => eprintln!("tboardfs-rust: mesh {tag:?} at step {step}: {err}"),
+            Err(err) => log::warn!("mesh {tag:?} at step {step}: {err}"),
         }
     }
     let geometry: BTreeMap<_, _> = assets
@@ -1174,7 +1174,7 @@ fn index_shard(
                             if let Some(json) = json {
                                 dir.step_bytes(stem(), "json", json, step, time);
                             } else {
-                                eprintln!("tboardfs-rust: tensor {tag:?} at step {step} exceeds the nested JSON array limit");
+                                log::warn!("tensor {tag:?} at step {step} exceeds the nested JSON array limit");
                             }
                             dir.step_file(
                                 format!("{}.npy", stem()),
@@ -1250,7 +1250,7 @@ fn index_shard(
                     Some(Ok(Some(bytes))) => event::cache::decode(frame.data, bytes)
                         .or_else(|| event::decode(frame.data).ok()),
                     Some(Err(err)) => {
-                        eprintln!("tboardfs-rust: ignoring disk index for {}: {err}", shard.path.display());
+                        log::warn!("ignoring disk index for {}: {err}", shard.path.display());
                         cached = None;
                         event::decode(frame.data).ok()
                     }
@@ -1270,7 +1270,7 @@ fn index_shard(
             return Err(err);
         }
         if err.kind() != io::ErrorKind::UnexpectedEof {
-            eprintln!(
+            log::warn!(
                 "{}: retaining complete frames before {err}",
                 shard.path.display()
             );
@@ -1278,7 +1278,7 @@ fn index_shard(
     }
     source.check()?;
     if malformed > 0 {
-        eprintln!(
+        log::warn!(
             "{}: {malformed} record(s) could not be decoded as Event protobufs",
             shard.path.display()
         );

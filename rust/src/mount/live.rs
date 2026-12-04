@@ -114,7 +114,7 @@ impl Pending {
             ) {
                 Ok(dir) => dir.map(|dir| (index, dir)),
                 Err(err) => {
-                    eprintln!("tboardfs-rust: prefetch {}: {err}", self.path.display());
+                    log::warn!("prefetch {}: {err}", self.path.display());
                     None
                 }
             };
@@ -175,7 +175,7 @@ impl Indexer {
                     jobs.push((shard, source));
                 }
                 Ok(_) => {}
-                Err(err) => eprintln!("tboardfs-rust: prefetch {}: {err}", shard.path.display()),
+                Err(err) => log::warn!("prefetch {}: {err}", shard.path.display()),
             }
         }
         if jobs.is_empty() || self.checkpoint().is_err() {
@@ -185,7 +185,7 @@ impl Indexer {
             Ok(Some(build)) => build,
             Ok(None) => return,
             Err(err) => {
-                eprintln!("tboardfs-rust: opening prefetch writers: {err}");
+                log::warn!("opening prefetch writers: {err}");
                 return;
             }
         };
@@ -196,7 +196,7 @@ impl Indexer {
                 if err.kind() != io::ErrorKind::Interrupted
                     || !self.activity.state.lock().unwrap().stopped
                 {
-                    eprintln!("tboardfs-rust: prefetch {}: {err}", shard.path.display());
+                    log::warn!("prefetch {}: {err}", shard.path.display());
                 }
             }
         };
@@ -211,7 +211,7 @@ impl Indexer {
         {
             Ok(pool) => pool,
             Err(err) => {
-                eprintln!("tboardfs-rust: creating prefetch pool: {err}");
+                log::warn!("creating prefetch pool: {err}");
                 return;
             }
         };
@@ -469,7 +469,7 @@ impl State {
                 Ok(Some((path, shards, index, scanned, ordinary_only)))
             })()
             .map_err(|err| {
-                eprintln!("tboardfs-rust: refreshing inode {}: {err}", owner.0);
+                log::error!("refreshing inode {}: {err}", owner.0);
                 Errno::EIO
             })?;
             let Some((path, shards, mut live_index, scanned, ordinary_only)) = work else {
@@ -514,7 +514,7 @@ impl State {
                     if let Some(index) = live_index {
                         local.index = Some(Box::new(index));
                     }
-                    eprintln!("tboardfs-rust: refreshing inode {}: {err}", owner.0);
+                    log::error!("refreshing inode {}: {err}", owner.0);
                     return Err(Errno::EIO);
                 }
                 Ok(dir) => {

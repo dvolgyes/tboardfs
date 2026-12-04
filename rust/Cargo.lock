@@ -900,6 +900,8 @@ dependencies = [
  "crc32c",
  "flate2",
  "fuser",
+ "libc",
+ "log",
  "npyz",
  "prost-reflect",
  "quick-protobuf",

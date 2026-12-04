@@ -78,7 +78,15 @@ mkdir -p mnt-rust
 rust/target/release/tboardfs-rust runs mnt-rust
 ```
 
-Run `fusermount3 -u mnt-rust` from another terminal to stop the foreground mount.
+The command returns once the mount is ready, and `fusermount3 -u mnt-rust` stops it.
+
+The Rust mount accepts the options of the Python mount command:
+
+- `--foreground` keeps the mount attached to the terminal, and `--background` is the default.
+- `--root-owner` is the default, and `--user-owner` shows the mounting user as the owner.
+- `--logfile FILE` appends diagnostics, `--loglevel LEVEL` filters them, and `-q` hides the disk index recommendation.
+- A background mount shows only warnings, errors and the recommendation on the terminal until it is ready.
+- The mount accepts `--cache-size-mb` but ignores it with a warning, because rendered files stay in its tree.
 
 For a static x86-64 GNU build, run:
 

@@ -167,7 +167,7 @@ fn with_read_space(size: usize, read: impl FnOnce(&mut [u8])) {
 }
 
 fn read_error(ino: INodeNo, err: io::Error, reply: ReplyData) {
-    eprintln!("tboardfs-rust: reading inode {}: {err}", ino.0);
+    log::error!("reading inode {}: {err}", ino.0);
     reply.error(Errno::EIO);
 }
 
@@ -402,15 +402,32 @@ impl Filesystem for Mount {
     }
 }
 
+/// How the mount presents and refreshes its tree.
+pub(crate) struct Settings {
+    pub workers: usize,
+    pub options: view::Options,
+    pub refresh: Refresh,
+    pub passthrough: bool,
+    pub owner: (u32, u32),
+}
+
+/// Mounts the tree and serves requests until the mount ends.
+///
+/// `ready` runs once the kernel mount exists and before the mount serves requests.
 pub(crate) fn mount(
     root: Root,
     mountpoint: &Path,
-    workers: usize,
-    options: view::Options,
-    refresh: Refresh,
-    passthrough: bool,
+    settings: Settings,
     disk_index: Option<DiskIndex>,
+    ready: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    let Settings {
+        workers,
+        options,
+        refresh,
+        passthrough,
+        owner: (uid, gid),
+    } = settings;
     let runs = root.discover(Path::new(""), passthrough)?;
     let mut queue = Vec::new();
     let preload = if disk_index.is_some() {
@@ -442,8 +459,8 @@ pub(crate) fn mount(
         ttl,
         ordinary_handles: Mutex::new(HashMap::new()),
         next_ordinary: AtomicU64::new(1 << 63),
-        uid: rustix::process::geteuid().as_raw(),
-        gid: rustix::process::getegid().as_raw(),
+        uid,
+        gid,
     };
     let mut options = Config::default();
     options.n_threads = Some(FUSE_THREADS);
@@ -457,6 +474,7 @@ pub(crate) fn mount(
     ];
     let session = fuser::Session::new(fs, mountpoint, &options)?;
     indexer.root.mounted(mountpoint)?;
+    ready()?;
     let prefetch = if indexer.preload.is_some() || !queue.is_empty() {
         let worker = indexer.clone();
         Some(
