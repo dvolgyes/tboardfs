@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Usage: scripts/build_wheels.sh [OUTDIR]
-# Builds the sdist, the pure Python wheel, and an x86-64 Linux wheel that bundles the static Rust mount.
+# Builds the sdist, the pure Python wheel, and a Linux wheel that bundles the static Rust mount.
+# The Linux wheel is for the architecture of this machine: x86_64 or aarch64.
 set -euo pipefail
 
 root=$(realpath "$(dirname "$0")/..")
 out=$(realpath -m "${1:-$root/dist}")
-target=x86_64-unknown-linux-gnu
-platform=manylinux_2_17_x86_64.musllinux_1_2_x86_64
+arch=$(uname -m)
+if [[ $arch != x86_64 && $arch != aarch64 ]]; then
+	printf '%s: there is no Rust wheel for %s; build on x86_64 or aarch64 Linux\n' "$0" "$arch" >&2
+	exit 1
+fi
+target=$arch-unknown-linux-gnu
+platform=manylinux_2_17_$arch.musllinux_1_2_$arch
 binary=${CARGO_TARGET_DIR:-$root/rust/target}/$target/release/tboardfs-rust
 
 if [[ -e $root/tboardfs/bin ]]; then

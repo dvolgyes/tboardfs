@@ -41,8 +41,9 @@ def main() -> None:
     bundled = BINARY.is_file() and os.access(BINARY, os.X_OK)
     if backend == "rust" and not bundled:
         sys.exit(
-            "tboardfs: warning: --backend rust is not available: only the x86-64 "
-            f"Linux wheel bundles the Rust mount, and there is no executable {BINARY}"
+            "tboardfs: warning: --backend rust is not available: only the x86-64 and "
+            "ARM64 Linux wheels bundle the Rust mount, and there is no executable "
+            f"{BINARY}"
         )
     if bundled and backend != "python":
         os.execv(BINARY, ["tboardfs", *sys.argv[1:]])  # noqa: S606

@@ -43,8 +43,8 @@ The Python package has two commands:
 - `tboardfs-file` lists and copies the same virtual files without FUSE, for example in scripts, in containers, or on
   machines where you cannot mount.
 
-On x86-64 Linux, `tboardfs` runs a bundled, faster Rust mount and uses the Python mount elsewhere; `--backend python` or
-`--backend rust` selects one explicitly.
+On x86-64 and ARM64 Linux, `tboardfs` runs a bundled, faster Rust mount and uses the Python mount elsewhere;
+`--backend python` or `--backend rust` selects one explicitly.
 
 ## Installation
 
@@ -68,20 +68,21 @@ uvx tboardfs SOURCE MOUNTPOINT
 ```
 
 Use `uv build` to build the pure Python wheel and source distribution without a C compiler. Use
-`scripts/build_wheels.sh [OUTDIR]` to also build the x86-64 Linux wheel, which bundles the static Rust mount. That
-script needs Rust 1.85 or later, and its default output directory is `dist`. `scripts/check_wheels.sh DIST` installs the
-built wheels and checks them.
+`scripts/build_wheels.sh [OUTDIR]` to also build the Linux wheel for the architecture of your machine (x86-64 or ARM64),
+which bundles the static Rust mount. That script needs Rust 1.85 or later, and its default output directory is `dist`.
+`scripts/check_wheels.sh DIST` installs the built wheels and checks them.
 
 To release, run `scripts/bump_version.sh [VERSION]`, then push the commit and the tag that it prints. Without `VERSION`,
 the script increments the last number, for example from `0.4.3` to `0.4.4`. It sets the version of the Python package
 and of the Rust crate, commits the change, and tags it. `tboardfs --version` shows the version and the backend, for
-example `tboardfs 0.4.4 (rust backend)`. The release workflow then tests and builds the sdist and both wheels, publishes
-them to PyPI, and attaches them to a GitHub release.
+example `tboardfs 0.4.4 (rust backend)`. The release workflow then tests and builds the sdist, the pure wheel, and the
+x86-64 and ARM64 Linux wheels on native runners, publishes them to PyPI, and attaches them to a GitHub release. A manual
+run of the release workflow on a branch builds and checks the same files but does not publish them.
 
 ## Experimental Rust Mount
 
-`tboardfs-rust` is the accelerated Linux mount. The x86-64 Linux wheel bundles it, for both glibc and musl systems.
-Other platforms install the pure Python wheel, which has only the Python mount.
+`tboardfs-rust` is the accelerated Linux mount. The x86-64 and ARM64 Linux wheels bundle it, for both glibc and musl
+systems. Other platforms install the pure Python wheel, which has only the Python mount.
 
 Build it from the repository with Rust 1.85 or later:
 
@@ -106,7 +107,7 @@ The Rust mount accepts the options of the Python mount command:
 the Python mount otherwise. `--backend python` always works. `--backend rust` prints a warning and exits with status 1
 when the package does not contain the Rust mount.
 
-For a static x86-64 GNU build, run:
+For a static GNU build, run this on x86-64 Linux, or use `aarch64-unknown-linux-gnu` on ARM64 Linux:
 
 ```sh
 RUSTFLAGS="-Ctarget-feature=+crt-static" \
