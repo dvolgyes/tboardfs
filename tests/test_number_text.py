@@ -224,6 +224,30 @@ def test_a_scalar_has_the_digits_of_its_type(
 
 
 @pytest.mark.parametrize(
+    ("dtype", "data", "text"),
+    [
+        (1, np.array(0.1, "<f4"), ["0.1", "-3.0"]),
+        (2, np.array(0.1, "<f8"), ["0.1", "-3.0"]),
+    ],
+)
+def test_an_int8_shard_takes_the_float_type_of_another_shard(
+    tmp_path: Path, dtype: int, data: np.ndarray, text: list[str]
+) -> None:
+    for step, (kind, raw) in enumerate([(dtype, data), (6, np.array(-3, "i1"))]):
+        event, tensor = _tensor("scalars", kind, [])
+        event.step = event.wall_time = step + 1
+        tensor.tensor_content = raw.tobytes()
+        name = f"events.out.tfevents.{step + 1}.host"
+        (tmp_path / name).write_bytes(_frame(event.SerializeToString()))
+    fs = TensorBoardFS(tmp_path, refresh_age_seconds=0, source_check_seconds=0)
+
+    rows = _read(fs, "/scalars/many.json").decode()
+
+    values = re.findall(r'"value": ([^,\n]+)', rows)
+    assert values == text
+
+
+@pytest.mark.parametrize(
     ("dtype", "values"),
     [
         (1, np.full((6, 1), 0.1, "<f4")),

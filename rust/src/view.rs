@@ -2255,6 +2255,30 @@ mod tests {
     }
 
     #[test]
+    fn an_int8_shard_takes_the_float_type_of_another_shard() {
+        let int8 = tensor(6, &[], &field(0x22, &[0xfd]));
+        for (dtype, data) in [
+            (1, 0.1_f32.to_le_bytes().to_vec()),
+            (2, 0.1_f64.to_le_bytes().to_vec()),
+        ] {
+            let float = tensor(dtype, &[], &field(0x22, &data));
+            let mut live = Live::new(&frame(&summary_event(&value("scalars", &float))));
+            let mut second = summary_event(&value("scalars", &int8));
+            second[1..9].copy_from_slice(&2.0_f64.to_le_bytes());
+            second[10] = 2;
+            let path = live.temp.0.join("run").join("events.out.tfevents.2.host");
+            fs::write(path, frame(&second)).unwrap();
+            let rows = text(live.refresh(), "scalars/many.json");
+            let values: Vec<&str> = rows
+                .lines()
+                .filter_map(|line| line.trim().strip_prefix("\"value\": "))
+                .map(|value| value.trim_end_matches(','))
+                .collect();
+            assert_eq!(values, ["0.1", "-3.0"], "dtype {dtype}");
+        }
+    }
+
+    #[test]
     fn a_scalar_has_the_digits_of_its_type() {
         let cases = [
             (None, 0.1_f32.to_le_bytes().to_vec()),

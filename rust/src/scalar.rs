@@ -91,9 +91,11 @@ impl Dtype {
         use Dtype::*;
         match (self, other) {
             (Bool, ty) | (ty, Bool) => ty,
-            (F64 | I32 | U32 | I64 | U64, F16 | F32 | F64)
-            | (F16 | F32 | F64, F64 | I32 | U32 | I64 | U64) => F64,
-            (F32 | I16 | U16, F16 | F32) | (F16 | F32, F32 | I16 | U16) => F32,
+            (F64, _)
+            | (_, F64)
+            | (I32 | U32 | I64 | U64, F16 | F32)
+            | (F16 | F32, I32 | U32 | I64 | U64) => F64,
+            (F32, _) | (_, F32) | (I16 | U16, F16) | (F16, I16 | U16) => F32,
             (F16, _) | (_, F16) => F16,
             (left, right) => {
                 let (ls, lw) = left.integer();
@@ -438,10 +440,21 @@ mod tests {
             (F16, F32, F32),
             (F32, U32, F64),
             (F32, U16, F32),
+            (F32, I8, F32),
+            (F32, U8, F32),
             (F64, F64, F64),
+            (F64, I8, F64),
+            (F64, U16, F64),
+            (F64, F16, F64),
         ] {
             assert_eq!(left.promote(right), expected);
             assert_eq!(right.promote(left), expected);
+        }
+        let all = [Bool, I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64];
+        for left in all {
+            for right in all {
+                assert_eq!(left.promote(right), right.promote(left));
+            }
         }
         assert_eq!(Dtype::tensor(14), Some(F32));
         assert_eq!(Dtype::tensor(19), Some(F16));
