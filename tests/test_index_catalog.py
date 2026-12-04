@@ -58,6 +58,44 @@ def test_truncated_checksum_is_a_miss(tmp_path: Path) -> None:
     assert catalog.find(source, 123, "policy") is None
 
 
+def test_damaged_payload_and_its_entry_are_removed(tmp_path: Path) -> None:
+    directory = tmp_path / "cache"
+    source = tmp_path / "source"
+    catalog = CacheCatalog(directory, 100)
+    catalog.put(source, 123, "policy", _DIGEST, b"index")
+    record = catalog.find(source, 123, "policy")
+    assert record is not None
+    payload = _payload(directory)
+    payload.write_bytes(b"indeX")
+
+    assert catalog.read(record) is None
+    assert not payload.exists()
+    assert catalog.find(source, 123, "policy") is None
+
+    catalog.put(source, 123, "policy", _DIGEST, b"index", only_if_missing=True)
+    record = catalog.find(source, 123, "policy")
+    assert record is not None
+    assert catalog.read(record) == b"index"
+
+
+def test_damaged_payload_is_kept_while_a_writer_holds_the_lock(tmp_path: Path) -> None:
+    directory = tmp_path / "cache"
+    source = tmp_path / "source"
+    catalog = CacheCatalog(directory, 100)
+    catalog.put(source, 123, "policy", _DIGEST, b"index")
+    record = catalog.find(source, 123, "policy")
+    assert record is not None
+    payload = _payload(directory)
+    payload.write_bytes(b"in")
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert catalog.read(record) is None
+        assert payload.exists()
+    finally:
+        os.close(fd)
+
+
 def test_checksum_and_include_only_regular_private_payloads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -73,14 +111,20 @@ def test_checksum_and_include_only_regular_private_payloads(
 
     payload.write_bytes(b"wrong")
     assert catalog.read(record) is None
+    assert not payload.exists()
 
-    def reject_read(_fd: int, _length: int) -> bytes:
-        pytest.fail("an unsafe payload must be rejected before reading")
+    catalog_read = IndexCacheFiles.read
+
+    def reject_read(fd: int, length: int) -> bytes:
+        if length == record.length + 1:
+            pytest.fail("an unsafe payload must be rejected before reading")
+        return catalog_read(fd, length)
 
     monkeypatch.setattr(IndexCacheFiles, "read", reject_read)
     payload.write_bytes(b"index" * 21)
+    payload.chmod(0o600)
     assert catalog.read(record) is None
-    payload.unlink()
+    assert not payload.exists()
     external = tmp_path / "external"
     external.write_bytes(b"index")
     external.chmod(0o600)

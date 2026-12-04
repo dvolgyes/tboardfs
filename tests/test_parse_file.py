@@ -915,17 +915,19 @@ def test_huge_declared_length_is_corruption_without_allocation(
     assert [row["step"] for row in rows] == [1]
 
 
-def test_malformed_payload_is_skipped_in_tolerant_mode(tmp_path: Path) -> None:
-    """A framed record with an undecodable payload does not hide later records."""
+def test_undecodable_payload_is_corruption(tmp_path: Path) -> None:
+    """A framed record that is not an Event stops the scan like a checksum failure."""
     path = tmp_path / "events.out.tfevents"
     path.write_bytes(_loss_record(1) + _record(b"\xff\xff\xff") + _loss_record(2))
 
-    tree = SingleEventTree(path, step_digits=1)
-
-    rows = json.loads(tree.read_file("/scalars/loss.json"))
-    assert [row["step"] for row in rows] == [1, 2]
-    paths = list(tree.iter_file_paths(view="raw"))
-    assert b"".join(tree.read_file(name) for name in paths) == path.read_bytes()
+    with pytest.raises(TFRecordError, match="not a valid Event protobuf") as error:
+        SingleEventTree(path, step_digits=1)
+    assert error.value.corrupt
+    fs = TensorBoardFS(tmp_path, raw=True)
+    rows = json.loads(fs.read("/scalars/loss.json", 10000, 0))
+    assert [row["step"] for row in rows] == [1]
+    assert fs.readdir(f"/raw/{path.name}")[2:] == [f"{0:020d}.tfrecord"]
+    assert b"corrupt data starts at byte" in fs.read("/WARNING.txt", 10000, 0)
 
 
 def test_complete_frame_over_configured_limit_is_damage() -> None:

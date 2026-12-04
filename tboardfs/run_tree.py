@@ -12,6 +12,7 @@ from tboardfs.graph_files import GraphFiles
 from tboardfs.histogram_files import add_histogram_files
 from tboardfs.leaf_spec import LeafSpec
 from tboardfs.model import EventFileCache, JsonEntry, RunCache
+from tboardfs.model.damage import Damage
 from tboardfs.open3d_asset import OPEN3D_ASSETS, OPEN3D_PLUGIN
 from tboardfs.open3d_files import Open3DFiles
 from tboardfs.paths import _DirectoryNode, _Paths
@@ -50,7 +51,33 @@ class RunTree:
         FileTimes.stamp_dirs(run_node)
         if run.files:
             _RunAnalysis.install(run_node, lambda: epochs)
+        damaged = [
+            (path.name, cache.progress.damage)
+            for path, cache in sorted(run.files.items())
+            if cache.progress.damage is not None
+        ]
+        if damaged:
+            run_node["children"]["WARNING.txt"] = {
+                "type": "bytes",
+                "data": RunTree.warning(damaged),
+                "mtime": 0.0,
+            }
         return run_node
+
+    @staticmethod
+    def warning(damaged: list[tuple[str, Damage]]) -> bytes:
+        """Say which event files were read only up to corrupt data, and where it starts."""
+        lines = [
+            "tboardfs stopped reading these event files at corrupt data.",
+            "It shows only the data before the corruption.",
+            "",
+            *(
+                f"{name}: the first {damage.offset} bytes are valid; corrupt data"
+                f" starts at byte {damage.offset} ({damage.reason})."
+                for name, damage in damaged
+            ),
+        ]
+        return "\n".join(lines).encode() + b"\n"
 
     @staticmethod
     def append(
@@ -67,6 +94,8 @@ class RunTree:
 
         The caller proves that earlier file caches and sidecars are unchanged.
         """
+        if before.progress.damage != after.progress.damage:
+            return None
         if before.progress.processed_pos == after.progress.processed_pos:
             return tree
 

@@ -48,7 +48,7 @@ impl DiskIndex {
         Self::open_at(&base, source, mountpoint, max_bytes)
     }
 
-    fn open_at(base: &Path, source: &Path, mountpoint: &Path, max_bytes: u64) -> io::Result<Self> {
+    pub(crate) fn open_at(base: &Path, source: &Path, mountpoint: &Path, max_bytes: u64) -> io::Result<Self> {
         if !base.is_absolute() || base.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(denied(
                 "cache base must be absolute and must not contain '..'",
@@ -139,7 +139,7 @@ impl DiskIndex {
             return Ok(None);
         }
         if len < OVERHEAD || (source_len == 0 && len != OVERHEAD) {
-            return Err(invalid("incomplete disk index"));
+            return Err(self.reject(&name, &meta, "incomplete disk index"));
         }
         let file = File::open(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
         let mut footer = [0; END.len()];
@@ -148,10 +148,17 @@ impl DiskIndex {
         let mut header = [0; HEADER];
         file.read_exact(&mut header)?;
         if &footer != END || header != stream_header(key, source_len, source_mtime) {
-            return Err(invalid("disk index header or footer does not match"));
+            return Err(self.reject(
+                &name,
+                &meta,
+                "disk index header or footer does not match",
+            ));
         }
         Ok(Some(Reader {
             file,
+            directory: self.directory.try_clone()?,
+            name,
+            identity: identity(&meta),
             next: 0,
             source_len,
             remaining: len - OVERHEAD,
@@ -160,11 +167,18 @@ impl DiskIndex {
         }))
     }
 
+    fn reject(&self, name: &str, meta: &Metadata, message: &'static str) -> io::Error {
+        match discard(&self.directory, name, identity(meta)) {
+            Ok(()) => invalid(message),
+            Err(err) => io::Error::new(err.kind(), format!("{message}; removing it failed: {err}")),
+        }
+    }
+
     pub(crate) fn begin(&self) -> io::Result<Option<Build<'_>>> {
         if self.max_bytes < OVERHEAD {
             return Ok(None);
         }
-        let Some(lock) = self.try_lock()? else {
+        let Some(lock) = try_lock(&self.directory)? else {
             return Ok(None);
         };
         Ok(Some(Build {
@@ -174,14 +188,30 @@ impl DiskIndex {
             _lock: lock,
         }))
     }
+}
 
-    fn try_lock(&self) -> io::Result<Option<File>> {
-        let handle = File::from(openat(&self.directory, ".", DIR_FLAGS, Mode::empty())?);
-        match flock(&handle, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(handle)),
-            Err(Errno::AGAIN) => Ok(None),
-            Err(err) => Err(err.into()),
+fn try_lock(directory: &File) -> io::Result<Option<File>> {
+    let handle = File::from(openat(directory, ".", DIR_FLAGS, Mode::empty())?);
+    match flock(&handle, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(handle)),
+        Err(Errno::AGAIN) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Remove a damaged entry so the next prefetch rebuilds it.
+///
+/// Skips removal while a build holds the directory lock, and when the name
+/// now refers to a different file.
+fn discard(directory: &File, name: &str, expected: (u64, u64)) -> io::Result<()> {
+    let Some(_lock) = try_lock(directory)? else {
+        return Ok(());
+    };
+    match entry_handle(directory, name)? {
+        Some((_, meta)) if identity(&meta) == expected => {
+            Ok(unlinkat(directory, name, AtFlags::empty())?)
         }
+        _ => Ok(()),
     }
 }
 
@@ -277,6 +307,9 @@ impl Build<'_> {
 
 pub(crate) struct Reader {
     file: BufReader<File>,
+    directory: File,
+    name: String,
+    identity: (u64, u64),
     next: u64,
     source_len: u64,
     remaining: u64,
@@ -326,6 +359,11 @@ impl Reader {
         self.remaining = remaining;
         self.failed = false;
         Ok((value_len != 0).then_some(self.value.as_slice()))
+    }
+
+    /// Remove this entry after `read` found it damaged.
+    pub(crate) fn discard(self) -> io::Result<()> {
+        discard(&self.directory, &self.name, self.identity)
     }
 }
 
@@ -755,6 +793,46 @@ mod tests {
                 .read(0, 3, 1)
                 .is_err()
         );
+    }
+
+    fn writable(index: &DiskIndex, key: [u8; 16]) -> File {
+        let (handle, _) = entry_handle(&index.directory, entry_name(key))
+            .unwrap()
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+            .unwrap()
+    }
+
+    fn present(index: &DiskIndex, key: [u8; 16]) -> bool {
+        entry_handle(&index.directory, entry_name(key))
+            .unwrap()
+            .is_some()
+    }
+
+    #[test]
+    fn damaged_entries_are_removed_unless_a_build_is_active() {
+        let (_temp, index) = fixture(4096);
+        let key = [20; 16];
+        publish(&index, key, (0, 0), b"good");
+        writable(&index, key)
+            .write_all_at(b"X", (HEADER + ENTRY) as u64)
+            .unwrap();
+        let mut reader = index.load_key(key, 19, (0, 0)).unwrap().unwrap();
+        assert!(reader.read(0, 3, 1).is_err());
+        reader.discard().unwrap();
+        assert!(!present(&index, key));
+
+        publish(&index, key, (0, 0), b"good");
+        let file = writable(&index, key);
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        let build = index.begin().unwrap().unwrap();
+        assert!(index.load_key(key, 19, (0, 0)).is_err());
+        assert!(present(&index, key));
+        drop(build);
+        assert!(index.load_key(key, 19, (0, 0)).is_err());
+        assert!(!present(&index, key));
     }
 
     #[test]

@@ -467,6 +467,15 @@ struct Index {
     metadata: event::RunMetadata,
     version: f64,
     names: name::Map,
+    damage: BTreeMap<usize, Damage>,
+}
+
+/// Where scanning of one event file stopped at corrupt data.
+#[derive(Clone)]
+struct Damage {
+    file: String,
+    valid: u64,
+    reason: String,
 }
 
 impl Index {
@@ -885,6 +894,12 @@ fn render(options: &Options, index: &Index, assets: &sidecars::Assets) -> io::Re
         dir.file("epochs.tsv".into(), Content::Bytes(Arc::new(epochs.tsv)));
         dir.file("epochs.json".into(), Content::Bytes(Arc::new(epochs.json)));
     }
+    if !index.damage.is_empty() {
+        dir.file(
+            "WARNING.txt".into(),
+            Content::Bytes(Arc::new(warning(&index.damage))),
+        );
+    }
     if breakdown {
         epoch::add(&mut dir, &markers);
     }
@@ -976,7 +991,8 @@ fn index_shard(
         checkpoint,
         first,
     } = live;
-    let mut malformed = 0;
+    index.damage.remove(&shard_id);
+    let mut corrupt = None;
     let name = options.raw.then(|| {
         name::component(
             shard.path.file_name().expect("event file name"),
@@ -987,6 +1003,18 @@ fn index_shard(
     let profiles = OnceCell::new();
     let scan = record::scan_from(&source.file, start, source.len, |batch| {
         let mut consume = |(frame, event): (record::Frame<'_>, Option<event::Event<'_>>)| {
+                let event = match event.map(|event| index.metadata.resolve(frame.data, event)) {
+                    Some(Ok(event)) => event,
+                    resolved => {
+                        let reason = if resolved.is_some() {
+                            "the record does not match its summary metadata"
+                        } else {
+                            "the record is not a valid Event protobuf"
+                        };
+                        corrupt = Some((frame.offset, reason));
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+                    }
+                };
                 *checkpoint = Some(frame.checkpoint());
                 if let Some(name) = &name {
                     index.dir.dir("raw".into()).dir(name.clone()).file(
@@ -998,14 +1026,6 @@ fn index_shard(
                         }),
                     );
                 }
-                let Some(event) = event else {
-                    malformed += 1;
-                    return Ok(());
-                };
-                let event = index.metadata.resolve(frame.data, event).map_err(|_| {
-                    malformed += 1;
-                    io::Error::new(io::ErrorKind::InvalidData, "metadata replay failed")
-                })?;
                 let step = event.step;
                 match event.control {
                     Some(event::Control::Version(version)) => index.version = version,
@@ -1250,8 +1270,10 @@ fn index_shard(
                     Some(Ok(Some(bytes))) => event::cache::decode(frame.data, bytes)
                         .or_else(|| event::decode(frame.data).ok()),
                     Some(Err(err)) => {
-                        log::warn!("ignoring disk index for {}: {err}", shard.path.display());
-                        cached = None;
+                        log::warn!("removing damaged disk index for {}: {err}", shard.path.display());
+                        if let Some(Err(err)) = cached.take().map(Reader::discard) {
+                            log::warn!("removing disk index for {}: {err}", shard.path.display());
+                        }
                         event::decode(frame.data).ok()
                     }
                     _ => event::decode(frame.data).ok(),
@@ -1265,25 +1287,52 @@ fn index_shard(
             }, consume)
         }
     });
-    if let Err(err) = scan {
-        if !record::is_tail(&err) {
-            return Err(err);
-        }
-        if err.kind() != io::ErrorKind::UnexpectedEof {
-            log::warn!(
-                "{}: retaining complete frames before {err}",
-                shard.path.display()
-            );
-        }
-    }
+    let damage = match (scan, corrupt) {
+        (Ok(()), _) => None,
+        (Err(_), Some((offset, reason))) => Some((offset, reason.to_owned())),
+        (Err(err), None) => match record::corruption(&err) {
+            Some((offset, reason)) => Some((offset, reason.to_owned())),
+            None if record::is_tail(&err) => None,
+            None => return Err(err),
+        },
+    };
     source.check()?;
-    if malformed > 0 {
+    if let Some((valid, reason)) = damage {
         log::warn!(
-            "{}: {malformed} record(s) could not be decoded as Event protobufs",
+            "{}: stopped reading at corrupt data at byte {valid}: {reason}",
             shard.path.display()
+        );
+        let file = shard.path.file_name().unwrap_or(shard.path.as_os_str());
+        index.damage.insert(
+            shard_id,
+            Damage {
+                file: file.to_string_lossy().into_owned(),
+                valid,
+                reason,
+            },
         );
     }
     Ok(())
+}
+
+fn warning(damage: &BTreeMap<usize, Damage>) -> Vec<u8> {
+    let mut text = String::from(
+        "tboardfs stopped reading these event files at corrupt data.\n\
+         It shows only the data before the corruption.\n\n",
+    );
+    for Damage {
+        file,
+        valid,
+        reason,
+    } in damage.values()
+    {
+        writeln!(
+            text,
+            "{file}: the first {valid} bytes are valid; corrupt data starts at byte {valid} ({reason})."
+        )
+        .expect("formatting a string");
+    }
+    text.into_bytes()
 }
 
 fn markers(series: &mut Scalars) -> Markers {
@@ -1441,5 +1490,148 @@ fn epoch_id(value: Number) -> Option<i64> {
             Some(value as i64)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "tboardfs-view-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(path.join("run")).unwrap();
+            fs::create_dir(path.join("mount")).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn masked(data: &[u8]) -> u32 {
+        let crc = crc32c::crc32c(data);
+        crc.rotate_right(15).wrapping_add(0xa282_ead8)
+    }
+
+    fn frame(payload: &[u8]) -> Vec<u8> {
+        let length = (payload.len() as u64).to_le_bytes();
+        let mut bytes = length.to_vec();
+        bytes.extend(masked(&length).to_le_bytes());
+        bytes.extend(payload);
+        bytes.extend(masked(payload).to_le_bytes());
+        bytes
+    }
+
+    fn scalar(tag: &str, step: u8) -> Vec<u8> {
+        let mut value = vec![0x0a, tag.len() as u8];
+        value.extend(tag.as_bytes());
+        value.extend([0x15, 0, 0, 0x80, 0x3f]);
+        let mut summary = vec![0x0a, value.len() as u8];
+        summary.extend(value);
+        let mut event = vec![0x09, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 0x10, step];
+        event.extend([0x2a, summary.len() as u8]);
+        event.extend(summary);
+        frame(&event)
+    }
+
+    fn render(bytes: &[u8]) -> Dir {
+        let temp = Temp::new();
+        fs::write(temp.0.join("run/events.out.tfevents.1.host"), bytes).unwrap();
+        let root = Root::new(&temp.0.join("run"), &temp.0.join("mount")).unwrap();
+        let shards = root.scan(Path::new(""), false).unwrap().events;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let options = Options {
+            raw: false,
+            scalars: vec![Format::Tsv],
+            step_digits: 6,
+            histograms: Vec::new(),
+            pr_curve_npy: false,
+            epoch_breakdown: false,
+        };
+        LiveIndex::default()
+            .refresh(&root, Path::new(""), &shards, &pool, &options, true)
+            .unwrap()
+            .unwrap()
+    }
+
+    fn names(dir: &Dir, found: &mut Vec<String>) {
+        for (name, entry) in &dir.0 {
+            found.push(name.clone());
+            if let Entry::Dir(child) = entry {
+                names(child, found);
+            }
+        }
+    }
+
+    fn has(dir: &Dir, name: &str) -> bool {
+        let mut found = Vec::new();
+        names(dir, &mut found);
+        found.iter().any(|found| found.contains(name))
+    }
+
+    fn warning(dir: &Dir) -> Option<String> {
+        match dir.0.get("WARNING.txt")? {
+            Entry::File(Leaf {
+                content: Content::Bytes(bytes),
+                ..
+            }) => Some(String::from_utf8(bytes.to_vec()).unwrap()),
+            _ => panic!("WARNING.txt is not a byte file"),
+        }
+    }
+
+    #[test]
+    fn undecodable_record_stops_the_scan_with_a_warning() {
+        let before = scalar("before", 1);
+        let mut bytes = before.clone();
+        bytes.extend(frame(&[0x0f, 0x00]));
+        bytes.extend(scalar("after", 2));
+        let dir = render(&bytes);
+        assert!(has(&dir, "before"));
+        assert!(!has(&dir, "after"));
+        let text = warning(&dir).expect("WARNING.txt");
+        assert!(text.contains("events.out.tfevents.1.host"), "{text}");
+        assert!(text.contains(&format!("first {} bytes", before.len())), "{text}");
+    }
+
+    #[test]
+    fn payload_crc_mismatch_stops_the_scan_with_a_warning() {
+        let before = scalar("before", 1);
+        let mut bad = scalar("middle", 2);
+        let last = bad.len() - 5;
+        bad[last] ^= 1;
+        let mut bytes = before.clone();
+        bytes.extend(bad);
+        bytes.extend(scalar("after", 3));
+        let dir = render(&bytes);
+        assert!(has(&dir, "before"));
+        assert!(!has(&dir, "middle") && !has(&dir, "after"));
+        let text = warning(&dir).expect("WARNING.txt");
+        assert!(text.contains(&format!("first {} bytes", before.len())), "{text}");
+        assert!(text.contains("payload CRC mismatch"), "{text}");
+    }
+
+    #[test]
+    fn incomplete_tail_is_not_a_warning() {
+        let mut bytes = scalar("before", 1);
+        let after = scalar("after", 2);
+        bytes.extend(&after[..after.len() - 1]);
+        let dir = render(&bytes);
+        assert!(has(&dir, "before"));
+        assert!(!has(&dir, "after"));
+        assert!(warning(&dir).is_none());
     }
 }

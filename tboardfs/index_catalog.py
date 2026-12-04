@@ -198,17 +198,50 @@ class CacheCatalog:
                 IndexCacheFiles.directory(self._directory, create=False) as directory,
                 IndexCacheFiles.open_file(directory, record.name) as (fd, status),
             ):
-                if status.st_size != record.length:
-                    return None
-                body = IndexCacheFiles.read(fd, record.length + 1)
+                body = (
+                    IndexCacheFiles.read(fd, record.length + 1)
+                    if status.st_size == record.length
+                    else None
+                )
         except _ERRORS:
             return None
         if (
-            len(body) != record.length
+            body is None
+            or len(body) != record.length
             or xxhash.xxh3_128_digest(body) != record.checksum
         ):
+            self.discard(record)
             return None
         return body
+
+    def discard(self, record: CacheRecord) -> None:
+        """Remove a damaged payload and its entry, so that the next save rebuilds it.
+
+        A writer that holds the lock keeps both; its own sweep or a later read
+        removes them.
+        """
+        try:
+            with IndexCacheFiles.directory(self._directory, create=False) as directory:
+                try:
+                    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                with closing(sqlite3.connect(":memory:")) as connection:
+                    _Metadata.configure(connection)
+                    _Metadata.load(directory, connection)
+                    connection.execute(
+                        "DELETE FROM entries WHERE name = ?", (record.name,)
+                    )
+                    connection.commit()
+                    IndexCacheFiles.publish(directory, _CATALOG, connection.serialize())
+                    retained = {
+                        name
+                        for (name,) in connection.execute("SELECT name FROM entries")
+                    }
+                IndexCacheFiles.sweep(directory, retained)
+        except _ERRORS:
+            return
+        logger.warning("removed damaged persistent index {}", record.name)
 
     def _save_entry(
         self,

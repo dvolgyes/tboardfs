@@ -28,9 +28,9 @@ from tboardfs.index_segment import (
     _SegmentError,
 )
 from tboardfs.index_transport import _PackedResult, packed_work
-from tboardfs.indexer import _ParseState
 from tboardfs.model import EventFileCache, TFRecordError
 from tboardfs.model.packed_binaries import PackedBinaries
+from tboardfs.parse_state import _ParseState
 from tboardfs.restarts import _offset_restarts
 from tboardfs.tables import _TableRows
 from tboardfs.tfrecord import _iter_tfrecords

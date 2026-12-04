@@ -17,6 +17,7 @@ _OMIT_ROOT = frozenset(
         "raw",
         "epoch-breakdown",
         "llms.txt",
+        "WARNING.txt",
         NAME_MAP,
         "catalog.json",
         "epochs.json",

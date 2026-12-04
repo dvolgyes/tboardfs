@@ -10,14 +10,10 @@ from typing import Any, BinaryIO
 
 from tboardfs.event_source import SCAN_BUFFER, EventSource
 from tboardfs.file_status import FileIdentity
-from tboardfs.indexer import (
-    _MALFORMED_RECORD_ERRORS,
-    _ClockDependencies,
-    _EventIndexer,
-    _ParseState,
-)
+from tboardfs.indexer import _MALFORMED_RECORD_ERRORS, _EventIndexer
 from tboardfs.media_index import _BinaryWriter, _MediaIndex
 from tboardfs.model import EventFileCache, Record, TFRecordError
+from tboardfs.parse_state import _ClockDependencies, _ParseState
 from tboardfs.skip_failure import _ReplayRecordError, _speculative_record
 from tboardfs.tables import _ScalarRows
 from tboardfs.tfrecord import (

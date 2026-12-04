@@ -13,8 +13,9 @@ from test_tf2_summaries import _images
 from tboardfs.crc32c import masked_crc32c
 from tboardfs.index_segment import Segment
 from tboardfs.index_transport import packed_work
-from tboardfs.indexer import _EventIndexer, _ParseState
+from tboardfs.indexer import _EventIndexer
 from tboardfs.model import EventFileCache, Record
+from tboardfs.parse_state import _ParseState
 from tboardfs.proto import compat_pb2
 
 _SECOND_FRAME = _loss(2, 3.0)

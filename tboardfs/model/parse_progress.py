@@ -5,6 +5,7 @@ import numpy as np
 
 from tboardfs.file_status import FileIdentity
 from tboardfs.frame_index import FrameIndex
+from tboardfs.model.damage import Damage
 
 _UNINDEXED = FileIdentity(0, 0, None)
 
@@ -30,6 +31,7 @@ class ParseProgress:
         when it was last checked; while they stay the same, the file is not
         opened again
     :ivar provenance: origin and persistent eligibility of this index
+    :ivar damage: corrupt data at processed_pos that stopped the scan, if any
     """
 
     processed_pos: int = 0
@@ -42,6 +44,7 @@ class ParseProgress:
     effective_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     frames: FrameIndex = field(default_factory=FrameIndex)
     provenance: _ParseProvenance = field(default_factory=_ParseProvenance)
+    damage: Damage | None = None
 
     @property
     def resumed(self) -> bool:

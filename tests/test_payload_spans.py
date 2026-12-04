@@ -83,21 +83,25 @@ def test_mixed_summaries_keep_ordinals_and_clock(
 
     fs = TensorBoardFS(tmp_path)
     rows = json.loads(fs.read("/scalars/loss.json", 4096, 0))
+    last = [] if malformed else [(4, 3.0, 4.0, 3.0)]
     assert [
         (row["step"], row["value"], row["epoch"], row["relative_time"]) for row in rows
     ] == [
         (1, 0.0, 4.0, 0.0),
         (2, 1.5, 4.0, 1.0),
         (2, 2.5, 4.0, 1.0),
-        (4, 3.0, 4.0, 3.0),
+        *last,
     ]
-    for name, expected in (
-        ("000001.png", red),
-        ("000001_v2.png", green),
-        ("000002.png", green),
-        ("000002_v3.png", blue),
-        ("000004.png", blue),
-    ):
+    images = {
+        "000001.png": red,
+        "000001_v2.png": green,
+        "000002.png": green,
+        "000002_v3.png": blue,
+    }
+    if not malformed:
+        images["000004.png"] = blue
+    assert fs.readdir("/images/img")[2:] == sorted(images)
+    for name, expected in images.items():
         assert fs.read(f"/images/img/{name}", 4096, 0) == expected
 
 

@@ -560,16 +560,25 @@ def test_framing_only_commands_skip_signature_classification(
         detect.assert_not_called()
 
         checked = runner.invoke(main, ["list", str(source), "--view", "raw"])
-        assert checked.exit_code == 0 and checked.stdout.splitlines() == paths
-        assert "skipping malformed record" in checked.stderr
+        assert checked.exit_code == 1
+        assert "not a valid Event protobuf" in checked.stderr
+
+        whole = tmp_path / "events.out.tfevents.whole"
+        whole.write_bytes(frames[0])
+        checked = runner.invoke(main, ["list", str(whole), "--view", "raw"])
+        assert checked.exit_code == 0
         assert "custom_scalars record broken-layout at step 1" in checked.stderr
 
         typed = "/audio/clip/000001.wav"
-        result = runner.invoke(main, ["list", str(source), "--view", "both"])
+        result = runner.invoke(main, ["list", str(whole), "--view", "both"])
         assert result.exit_code == 0, result.output
-        assert result.stdout.splitlines() == [typed, "/catalog.json", *paths]
+        assert result.stdout.splitlines() == [
+            typed,
+            "/catalog.json",
+            f"/raw/{whole.name}/{0:020d}.tfrecord",
+        ]
         detect.assert_called_with(blob)
-        result = runner.invoke(main, ["get", str(source), typed, "-o", "-"])
+        result = runner.invoke(main, ["get", str(whole), typed, "-o", "-"])
         assert result.exit_code == 0, result.output
         assert result.stdout_bytes == blob
 

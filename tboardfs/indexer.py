@@ -1,8 +1,6 @@
 import os
 import struct
-from collections import defaultdict
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, cast
 
@@ -31,8 +29,10 @@ from tboardfs.model import (
     RestartMark,
     TFRecordError,
 )
+from tboardfs.model.damage import Damage
 from tboardfs.model.indexed_blob import IndexedBlob
 from tboardfs.model.parse_progress import _ParseProvenance
+from tboardfs.parse_state import _ParseState
 from tboardfs.payload_spans import PayloadSpans
 from tboardfs.proto_schema import _ProtoParser
 from tboardfs.range_proof import range_proof
@@ -40,7 +40,6 @@ from tboardfs.restarts import _offset_restarts, _RestartPurge
 from tboardfs.skip_failure import _diagnostic_provenance, _skip_error, _warn_skipped
 from tboardfs.summary import _Image, _SummaryParser
 from tboardfs.tables import (
-    _ScalarRows,
     _TableMerge,
     _TableRows,
 )
@@ -89,42 +88,6 @@ def parse_file(filename: str | Path) -> dict[str, Any]:
         "json_entries": cache.json_entries,
         "scalars": _TableMerge.sort_scalars(epochs.align(cache.scalars)),
     }
-
-
-@dataclass(slots=True)
-class _ClockDependencies:
-    """Record which inherited clock seeds were used or replaced."""
-
-    first_time: float | None
-    epoch: object
-    reads_first_time: bool = False
-    writes_first_time: bool = False
-    epoch_prefixes: tuple[dict[str, int], dict[str, int]] | None = None
-
-
-@dataclass
-class _ParseState:
-    """The table rows and the clock of one event file parse.
-
-    :ivar scalar_rows: scalar columns by tag
-    :ivar histogram_rows: histogram bucket columns by tag
-    :ivar first_time: wall time of the first event with values
-    :ivar epoch: the newest value of the epoch scalar
-    """
-
-    scalar_rows: dict[str, _ScalarRows] = field(
-        default_factory=lambda: defaultdict(_ScalarRows)
-    )
-    histogram_rows: dict[str, dict[str, list[Any]]] = field(
-        default_factory=lambda: defaultdict(_TableRows.empty_histogram_rows)
-    )
-    first_time: float | None = None
-    epoch: object = None
-    media: _MediaIndex = field(default_factory=_MediaIndex)
-    clock: _ClockDependencies | None = None
-    deferred_tensor_content: list[tuple[int, int, int, int]] | None = None
-    retain_tensor_extents: bool = False
-    checkpoint: Callable[[], bool] | None = None
 
 
 class _EventIndexer:
@@ -260,7 +223,13 @@ class _EventIndexer:
                     ),
                 )
             if error.corrupt:
-                logger.warning("stopped reading {}: {}", path, error)
+                progress.damage = Damage(progress.processed_pos, str(error))
+                logger.warning(
+                    "stopped reading {} at corrupt data at byte {}: {}",
+                    path,
+                    progress.processed_pos,
+                    error,
+                )
 
         provenance.cacheable = (
             provenance.cacheable
@@ -296,10 +265,10 @@ class _EventIndexer:
             for record in _iter_tfrecords(handle):
                 if checkpoint is not None and not checkpoint():
                     raise InterruptedError("speculative event indexing stopped")
-                progress.processed_pos = record.record_offset + record.total_size
-                progress.frames.append(progress.processed_pos, record.payload_crc)
                 try:
                     _EventIndexer.index_record(cache, record, state, strict=strict)
+                except TFRecordError:
+                    raise
                 except _MALFORMED_RECORD_ERRORS as error:
                     if strict:
                         raise
@@ -310,6 +279,8 @@ class _EventIndexer:
                         cache.source_path,
                         error,
                     )
+                progress.processed_pos = record.record_offset + record.total_size
+                progress.frames.append(progress.processed_pos, record.payload_crc)
         finally:
             _diagnostic_provenance.reset(token)
 
@@ -367,7 +338,14 @@ class _EventIndexer:
 
         A summary value that fails to index is skipped, unless strict.
         """
-        message = cast(Any, _ProtoParser.event(record.payload))
+        try:
+            message = cast(Any, _ProtoParser.event(record.payload))
+        except DecodeError as error:
+            if strict:
+                raise
+            raise TFRecordError(
+                "the record is not a valid Event protobuf", corrupt=True
+            ) from error
         kind = message.WhichOneof("what")
         wall_time = message.wall_time
         spans = PayloadSpans.for_payload(record.payload)

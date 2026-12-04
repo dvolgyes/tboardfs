@@ -169,6 +169,12 @@ pub(crate) fn is_tail(err: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<FramingError>())
 }
 
+/// Return where corrupt data starts and why, unless the error is an incomplete tail.
+pub(crate) fn corruption(err: &io::Error) -> Option<(u64, &str)> {
+    let cause = err.get_ref()?.downcast_ref::<FramingError>()?;
+    (err.kind() == io::ErrorKind::InvalidData).then_some((cause.offset, cause.message.as_str()))
+}
+
 fn frame_error(kind: io::ErrorKind, offset: u64, message: &str) -> io::Error {
     io::Error::new(
         kind,
