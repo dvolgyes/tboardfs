@@ -33,6 +33,7 @@ def _read_header(
             raise TFRecordError(
                 f"TFRecord length checksum mismatch at offset {record_offset}",
                 corrupt=True,
+                reason="length checksum mismatch",
             )
         previous = header, payload_size
     else:
@@ -41,6 +42,7 @@ def _read_header(
         raise TFRecordError(
             f"TFRecord length {payload_size} exceeds maximum {max_record_size} at offset {record_offset}",
             corrupt=True,
+            reason=f"length {payload_size} exceeds maximum {max_record_size}",
         )
     payload_offset = record_offset + _HEADER_SIZE
     if end - payload_offset < payload_size + _FOOTER_SIZE:
@@ -99,6 +101,7 @@ def _iter_tfrecords(
             raise TFRecordError(
                 f"TFRecord payload checksum mismatch at offset {record_offset}",
                 corrupt=True,
+                reason="payload checksum mismatch",
             )
         total_size = payload_size + _HEADER_SIZE + _FOOTER_SIZE
         yield Record(

@@ -223,7 +223,7 @@ class _EventIndexer:
                     ),
                 )
             if error.corrupt:
-                progress.damage = Damage(progress.processed_pos, str(error))
+                progress.damage = Damage(progress.processed_pos, error.reason)
                 logger.warning(
                     "stopped reading {} at corrupt data at byte {}: {}",
                     path,

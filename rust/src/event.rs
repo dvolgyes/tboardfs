@@ -295,6 +295,18 @@ pub(crate) fn npy_prefix(
     Ok(out)
 }
 
+const LIMIT: &str = "the Event exceeds a decoding limit: ";
+
+/// A wire-valid Event that this decoder will not index; the scan skips it.
+fn limit(message: &str) -> Error {
+    Error::Message(format!("{LIMIT}{message}"))
+}
+
+/// Whether a decode failed on a limit rather than on invalid protobuf.
+pub(crate) fn over_limit(err: &Error) -> bool {
+    matches!(err, Error::Message(message) if message.starts_with(LIMIT))
+}
+
 fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -652,7 +664,7 @@ fn summary<'a>(
         if tag == 10 {
             *has_values = true;
             if *ordinal >= MAX_ITEMS {
-                return Err(Error::Message("too many values in Event".into()));
+                return Err(limit("too many values in Event"));
             }
             value(wire.bytes()?, items, budget, metadata, inherited, *ordinal)?;
             *ordinal += 1;
@@ -665,7 +677,7 @@ fn summary<'a>(
 
 fn reserve_items(items: &[Item<'_>], count: usize) -> Result<()> {
     if count > MAX_ITEMS - items.len() {
-        return Err(Error::Message("too many typed items in Event".into()));
+        return Err(limit("too many typed items in Event"));
     }
     Ok(())
 }
@@ -1090,7 +1102,7 @@ impl LegacyHistogram {
         let mut wire = Wire::new(data);
         while !wire.reader.is_eof() {
             if values.len() == MAX_ITEMS {
-                return Err(Error::Message("too many histogram buckets".into()));
+                return Err(limit("too many histogram buckets"));
             }
             values.push(f64::from_bits(wire.fixed64()?));
         }
@@ -1103,7 +1115,7 @@ impl LegacyHistogram {
             &mut self.limits
         };
         if values.len() == MAX_ITEMS {
-            return Err(Error::Message("too many histogram buckets".into()));
+            return Err(limit("too many histogram buckets"));
         }
         values.push(value);
         Ok(())
@@ -1565,10 +1577,10 @@ impl<'a> Tensor<'a> {
         let elements = usize::try_from(self.shape.first)
             .ok()
             .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| Error::Message("invalid histogram tensor shape".into()))?;
+            .ok_or_else(|| limit("invalid histogram tensor shape"))?;
         let bytes = elements
             .checked_mul(width)
-            .ok_or_else(|| Error::Message("invalid histogram tensor size".into()))?;
+            .ok_or_else(|| limit("invalid histogram tensor size"))?;
         let mut values = Vec::new();
         if self.content.is_empty() {
             let mut wire = Wire::new(fields);

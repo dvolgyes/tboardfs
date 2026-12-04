@@ -1002,15 +1002,19 @@ fn index_shard(
     let digits = options.step_digits;
     let profiles = OnceCell::new();
     let scan = record::scan_from(&source.file, start, source.len, |batch| {
-        let mut consume = |(frame, event): (record::Frame<'_>, Option<event::Event<'_>>)| {
-                let event = match event.map(|event| index.metadata.resolve(frame.data, event)) {
-                    Some(Ok(event)) => event,
-                    resolved => {
-                        let reason = if resolved.is_some() {
-                            "the record does not match its summary metadata"
-                        } else {
-                            "the record is not a valid Event protobuf"
-                        };
+        let mut consume = |(frame, event): (record::Frame<'_>, quick_protobuf::Result<event::Event<'_>>)| {
+                let event = match event.and_then(|event| index.metadata.resolve(frame.data, event)) {
+                    Ok(event) => Some(event),
+                    Err(err) if event::over_limit(&err) => {
+                        log::warn!(
+                            "{}: skipping the record at byte {}: {err}",
+                            shard.path.display(),
+                            frame.offset
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        let reason = "the record is not a valid Event protobuf";
                         corrupt = Some((frame.offset, reason));
                         return Err(io::Error::new(io::ErrorKind::InvalidData, reason));
                     }
@@ -1026,6 +1030,9 @@ fn index_shard(
                         }),
                     );
                 }
+                let Some(event) = event else {
+                    return Ok(());
+                };
                 let step = event.step;
                 match event.control {
                     Some(event::Control::Version(version)) => index.version = version,
@@ -1268,21 +1275,21 @@ fn index_shard(
                 });
                 let event = match entry {
                     Some(Ok(Some(bytes))) => event::cache::decode(frame.data, bytes)
-                        .or_else(|| event::decode(frame.data).ok()),
+                        .map_or_else(|| event::decode(frame.data), Ok),
                     Some(Err(err)) => {
                         log::warn!("removing damaged disk index for {}: {err}", shard.path.display());
                         if let Some(Err(err)) = cached.take().map(Reader::discard) {
                             log::warn!("removing disk index for {}: {err}", shard.path.display());
                         }
-                        event::decode(frame.data).ok()
+                        event::decode(frame.data)
                     }
-                    _ => event::decode(frame.data).ok(),
+                    _ => event::decode(frame.data),
                 };
                 consume((frame, event))
             })
         } else {
             batch.decode(pool, |frame| {
-                let event = event::decode(frame.data).ok();
+                let event = event::decode(frame.data);
                 Ok((frame, event))
             }, consume)
         }
@@ -1548,24 +1555,79 @@ mod tests {
         frame(&event)
     }
 
+    const NAME: &str = "events.out.tfevents.1.host";
+    const NOT_EVENT: &str = "the record is not a valid Event protobuf";
+    const NESTED_GARBAGE: &[u8] =
+        b"\x10\x02\x2a\x10\x0a\x0e\x0a\x03mid\x4a\x02\x0f\x00\x15\x00\x00\x80\x3f";
+
+    fn expected(valid: usize, reason: &str) -> String {
+        format!(
+            "tboardfs stopped reading these event files at corrupt data.\n\
+             It shows only the data before the corruption.\n\n\
+             {NAME}: the first {valid} bytes are valid; corrupt data starts at byte {valid} ({reason}).\n"
+        )
+    }
+
+    struct Live {
+        temp: Temp,
+        root: Root,
+        pool: ThreadPool,
+        options: Options,
+        index: LiveIndex,
+        dir: Option<Dir>,
+    }
+
+    impl Live {
+        fn new(bytes: &[u8]) -> Self {
+            let temp = Temp::new();
+            fs::write(temp.0.join("run").join(NAME), bytes).unwrap();
+            let root = Root::new(&temp.0.join("run"), &temp.0.join("mount")).unwrap();
+            Self {
+                temp,
+                root,
+                pool: rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+                options: Options {
+                    raw: false,
+                    scalars: vec![Format::Tsv],
+                    step_digits: 6,
+                    histograms: Vec::new(),
+                    pr_curve_npy: false,
+                    epoch_breakdown: false,
+                },
+                index: LiveIndex::default(),
+                dir: None,
+            }
+        }
+
+        fn path(&self) -> PathBuf {
+            self.temp.0.join("run").join(NAME)
+        }
+
+        fn refresh(&mut self) -> &Dir {
+            let shards = self.root.scan(Path::new(""), false).unwrap().events;
+            let next = self
+                .index
+                .refresh(&self.root, Path::new(""), &shards, &self.pool, &self.options, true)
+                .unwrap();
+            if let Some(dir) = next {
+                self.dir = Some(dir);
+            }
+            self.dir.as_ref().expect("a rendered run")
+        }
+    }
+
     fn render(bytes: &[u8]) -> Dir {
-        let temp = Temp::new();
-        fs::write(temp.0.join("run/events.out.tfevents.1.host"), bytes).unwrap();
-        let root = Root::new(&temp.0.join("run"), &temp.0.join("mount")).unwrap();
-        let shards = root.scan(Path::new(""), false).unwrap().events;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let options = Options {
-            raw: false,
-            scalars: vec![Format::Tsv],
-            step_digits: 6,
-            histograms: Vec::new(),
-            pr_curve_npy: false,
-            epoch_breakdown: false,
-        };
-        LiveIndex::default()
-            .refresh(&root, Path::new(""), &shards, &pool, &options, true)
-            .unwrap()
-            .unwrap()
+        let mut live = Live::new(bytes);
+        live.refresh();
+        live.dir.take().unwrap()
+    }
+
+    fn varint(mut value: usize, bytes: &mut Vec<u8>) {
+        while value >= 0x80 {
+            bytes.push(value as u8 | 0x80);
+            value >>= 7;
+        }
+        bytes.push(value as u8);
     }
 
     fn names(dir: &Dir, found: &mut Vec<String>) {
@@ -1600,11 +1662,92 @@ mod tests {
         bytes.extend(frame(&[0x0f, 0x00]));
         bytes.extend(scalar("after", 2));
         let dir = render(&bytes);
+        assert_eq!(before.len(), 44);
         assert!(has(&dir, "before"));
         assert!(!has(&dir, "after"));
-        let text = warning(&dir).expect("WARNING.txt");
-        assert!(text.contains("events.out.tfevents.1.host"), "{text}");
-        assert!(text.contains(&format!("first {} bytes", before.len())), "{text}");
+        assert_eq!(warning(&dir), Some(expected(44, NOT_EVENT)));
+    }
+
+    #[test]
+    fn malformed_nested_message_is_corruption() {
+        let mut bytes = scalar("before", 1);
+        bytes.extend(frame(NESTED_GARBAGE));
+        bytes.extend(scalar("after", 3));
+        let dir = render(&bytes);
+        assert!(has(&dir, "before"));
+        assert!(!has(&dir, "mid") && !has(&dir, "after"));
+        assert_eq!(warning(&dir), Some(expected(44, NOT_EVENT)));
+    }
+
+    #[test]
+    fn zero_filled_region_stops_the_scan_with_a_warning() {
+        let mut bytes = scalar("before", 1);
+        bytes.extend([0; 64]);
+        bytes.extend(scalar("after", 3));
+        let dir = render(&bytes);
+        assert!(has(&dir, "before"));
+        assert!(!has(&dir, "after"));
+        assert_eq!(warning(&dir), Some(expected(44, "length checksum mismatch")));
+    }
+
+    #[test]
+    fn record_over_the_value_budget_is_skipped_without_a_warning() {
+        let mut summary = Vec::new();
+        for _ in 0..65_537 {
+            summary.extend([0x0a, 0x00]);
+        }
+        let mut event = vec![0x10, 0x02, 0x2a];
+        varint(summary.len(), &mut event);
+        event.extend(summary);
+        let mut bytes = scalar("before", 1);
+        bytes.extend(frame(&event));
+        bytes.extend(scalar("after", 3));
+        let dir = render(&bytes);
+        assert!(has(&dir, "before") && has(&dir, "after"));
+        assert_eq!(warning(&dir), None);
+    }
+
+    #[test]
+    fn repaired_region_removes_the_warning() {
+        use std::os::unix::fs::FileExt;
+        let before = scalar("before", 1);
+        let middle = scalar("middle", 2);
+        let mut bytes = before.clone();
+        bytes.extend(vec![0; middle.len()]);
+        let mut live = Live::new(&bytes);
+        assert_eq!(
+            warning(live.refresh()),
+            Some(expected(44, "length checksum mismatch"))
+        );
+
+        let file = fs::OpenOptions::new().write(true).open(live.path()).unwrap();
+        file.write_all_at(&middle, before.len() as u64).unwrap();
+        let dir = live.refresh();
+        assert!(has(dir, "before") && has(dir, "middle"));
+        assert_eq!(warning(dir), None);
+
+        let mut file = fs::OpenOptions::new().append(true).open(live.path()).unwrap();
+        std::io::Write::write_all(&mut file, &scalar("after", 3)).unwrap();
+        let dir = live.refresh();
+        assert!(has(dir, "middle") && has(dir, "after"));
+        assert_eq!(warning(dir), None);
+    }
+
+    #[test]
+    fn rewritten_file_removes_the_warning() {
+        let before = scalar("before", 1);
+        let mut bytes = before.clone();
+        bytes.extend(frame(&[0x0f, 0x00]));
+        bytes.extend(scalar("after", 2));
+        let mut live = Live::new(&bytes);
+        assert!(warning(live.refresh()).is_some());
+
+        let mut clean = before;
+        clean.extend(scalar("after", 2));
+        fs::write(live.path(), clean).unwrap();
+        let dir = live.refresh();
+        assert!(has(dir, "before") && has(dir, "after"));
+        assert_eq!(warning(dir), None);
     }
 
     #[test]
@@ -1619,9 +1762,10 @@ mod tests {
         let dir = render(&bytes);
         assert!(has(&dir, "before"));
         assert!(!has(&dir, "middle") && !has(&dir, "after"));
-        let text = warning(&dir).expect("WARNING.txt");
-        assert!(text.contains(&format!("first {} bytes", before.len())), "{text}");
-        assert!(text.contains("payload CRC mismatch"), "{text}");
+        assert_eq!(
+            warning(&dir),
+            Some(expected(before.len(), "payload checksum mismatch"))
+        );
     }
 
     #[test]

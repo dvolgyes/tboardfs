@@ -75,7 +75,7 @@ impl FrameMeta {
             return Err(frame_error(
                 io::ErrorKind::InvalidData,
                 self.offset,
-                "payload CRC mismatch",
+                "payload checksum mismatch",
             ));
         }
         Ok(Frame {
@@ -210,7 +210,7 @@ fn read_frame(
         return Err(frame_error(
             io::ErrorKind::InvalidData,
             offset,
-            "length CRC mismatch",
+            "length checksum mismatch",
         ));
     }
 
@@ -219,7 +219,7 @@ fn read_frame(
         return Err(frame_error(
             io::ErrorKind::InvalidData,
             offset,
-            "payload exceeds 64 MiB",
+            &format!("length {size} exceeds maximum {MAX_PAYLOAD_BYTES}"),
         ));
     }
     if remaining < HEADER_BYTES + size {
@@ -606,7 +606,7 @@ mod tests {
             bytes.len() as u64,
             io::ErrorKind::InvalidData,
             offset as u64,
-            "length CRC mismatch",
+            "length checksum mismatch",
         );
     }
 
@@ -623,7 +623,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(err.to_string(), "TFRecord at byte 0: payload CRC mismatch");
+        assert_eq!(err.to_string(), "TFRecord at byte 0: payload checksum mismatch");
     }
 
     #[test]
@@ -660,7 +660,7 @@ mod tests {
             bytes.len() as u64,
             io::ErrorKind::InvalidData,
             0,
-            "payload exceeds 64 MiB",
+            "length 18446744073709551615 exceeds maximum 67108864",
         );
     }
 }
