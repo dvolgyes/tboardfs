@@ -69,7 +69,7 @@ module() {
 }
 
 tlc() {
-	(CDPATH='' cd -- "$1" && java -XX:+UseParallelGC -Djava.io.tmpdir="$work" \
+	(CDPATH='' cd -- "$1" && java -XX:+UseParallelGC -Xmx10g -Djava.io.tmpdir="$work" \
 		${library:+"-DTLA-Library=$library"} -cp "$jar" \
 		tlc2.TLC -workers auto -metadir "$work/states-$(basename "$1")-$(basename "$2" .cfg)" \
 		-config "$2" "$(module "$2")")
@@ -158,7 +158,7 @@ mutants() {
 replay() {
 	cp "$spec"/FuseInodes.tla "$spec"/FuseKernel.tla "$spec"/TraceFuse.tla "$spec"/TraceFuse.cfg "$1"/
 	n=$(grep -c '^\[op' "$1/TraceData.tla")
-	(CDPATH='' cd -- "$1" && java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers 1 \
+	(CDPATH='' cd -- "$1" && java -XX:+UseParallelGC -Xmx2g -cp "$jar" tlc2.TLC -workers 1 \
 		-metadir "$1/states" -dump "$1/dump" -config TraceFuse.cfg TraceFuse.tla >"$1/log" 2>&1) || true
 	k=$(grep -oE '^/\\ i = [0-9]+' "$1/dump.dump" | grep -oE '[0-9]+' | sort -n | tail -1)
 	rm -rf "$1/states" "$1/dump.dump"
