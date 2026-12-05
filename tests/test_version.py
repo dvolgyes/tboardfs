@@ -23,6 +23,12 @@ def test_rust_crate_has_the_package_version() -> None:
     )
 
 
+def test_fuzz_lock_has_the_package_version() -> None:
+    lock = tomllib.loads((ROOT / "rust/fuzz/Cargo.lock").read_text())
+    crate = next(p for p in lock["package"] if p["name"] == "tboardfs-rust")
+    assert crate["version"] == _version("pyproject.toml", "project")
+
+
 @pytest.mark.parametrize("flag", ["--version", "-V"])
 def test_python_mount_reports_the_version_and_the_backend(flag: str) -> None:
     result = CliRunner().invoke(main, [flag])

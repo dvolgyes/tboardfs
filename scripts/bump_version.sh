@@ -35,11 +35,12 @@ fi
 uv version --no-sync --quiet "$new"
 sed -i "0,/^version = \".*\"$/s//version = \"$new\"/" rust/Cargo.toml
 cargo update --workspace --offline --quiet --manifest-path rust/Cargo.toml
+cargo update --offline --quiet --manifest-path rust/fuzz/Cargo.toml tboardfs-rust
 [[ $(uv version --short) == "$new" ]] || fail "pyproject.toml does not have version $new"
 [[ $(cargo pkgid --offline --manifest-path rust/Cargo.toml) == *"@$new" ]] ||
 	fail "rust/Cargo.toml does not have version $new"
 
-git add pyproject.toml uv.lock rust/Cargo.toml rust/Cargo.lock
+git add pyproject.toml uv.lock rust/Cargo.toml rust/Cargo.lock rust/fuzz/Cargo.lock
 git commit --quiet -m "Release $new"
 git tag -a "$new" -m "tboardfs $new"
 printf 'Push the commit and the tag to release %s:\n  git push origin HEAD %s\n' "$new" "$new" >&2
