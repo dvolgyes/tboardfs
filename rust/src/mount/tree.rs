@@ -522,6 +522,9 @@ fn vacant(name: String, list: &Listing) -> (String, usize) {
 }
 
 #[cfg(test)]
+mod conformance;
+
+#[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
