@@ -1,6 +1,7 @@
 #!/bin/sh
 # Usage: check.sh [--all | --mutants | --traces | --apalache]
-#   (none)     model-check FuseKernel.cfg, LiveRefresh.cfg and Activity.cfg
+#   (none)     model-check FuseKernel.cfg, LiveRefresh.cfg, Activity.cfg and
+#              DiskIndex.cfg
 #   --all      also FuseKernelShared.cfg (two directory handles) and
 #              LiveRefreshDeep.cfg (three environment steps)
 #   --mutants  check that every planted spec defect breaks its property
@@ -153,6 +154,22 @@ mutants() {
 	config=Activity.cfg
 	mutant leave-no-notify Activity.tla Liveness \
 		"s/waiting' = IF fg - 1 = 0 THEN {} ELSE waiting/waiting' = waiting/"
+
+	config=DiskIndex.cfg
+	mutant discard-ignores-identity DiskIndex.tla NoLoss \
+		's|lock = "none" /\\ ent\[k\] = f$|lock = "none" /\\ ent[k] # None|'
+	mutant discard-ignores-lock DiskIndex.tla BudgetExact \
+		's|# "no" /\\ lock = "none" /\\ ent|# "no" /\\ ent|'
+	mutant scan-keeps-tmp DiskIndex.tla TmpOwned \
+		's,^    /\\ tmp. = \[k \\in Keys |-> None\]$,    /\\ UNCHANGED tmp,'
+	mutant fits-ignores-newer DiskIndex.tla OlderFirst \
+		's|Sum({e \\in bent\[p\] : e # k /\\ bmt\[p\]\[e\] >= Mt(k)}, bsz\[p\]) + pending|pending|'
+	mutant evict-newest-first DiskIndex.tla OlderFirst \
+		's|bmt\[p\]\[e\] <= bmt\[p\]\[o\]|bmt[p][e] >= bmt[p][o]|'
+	mutant add-keeps-replaced DiskIndex.tla BudgetExact \
+		's|S.used - replaced + len\]|S.used + len]|'
+	mutant drop-skips-unlink DiskIndex.tla TmpOwned \
+		's|IF tmp\[k\] = wf\[p\]\[k\] THEN \[tmp EXCEPT !\[k\] = None\] ELSE tmp|tmp|'
 }
 
 replay() {
@@ -240,9 +257,9 @@ inductive() {
 }
 
 case ${1:-} in
-"") configs="FuseKernel.cfg LiveRefresh.cfg Activity.cfg" ;;
+"") configs="FuseKernel.cfg LiveRefresh.cfg Activity.cfg DiskIndex.cfg" ;;
 --apalache) configs=apalache ;;
---all) configs="FuseKernel.cfg FuseKernelShared.cfg LiveRefresh.cfg LiveRefreshDeep.cfg Activity.cfg" ;;
+--all) configs="FuseKernel.cfg FuseKernelShared.cfg LiveRefresh.cfg LiveRefreshDeep.cfg Activity.cfg DiskIndex.cfg" ;;
 --mutants) configs= ;;
 --traces) configs=traces ;;
 --replay)
