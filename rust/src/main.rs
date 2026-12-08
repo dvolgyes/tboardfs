@@ -5,6 +5,8 @@ mod embedded_archive;
 mod embedded_native;
 mod event;
 mod float_text;
+#[cfg(test)]
+mod fuzz;
 mod graph_proto;
 mod histogram;
 mod hparams;

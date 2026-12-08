@@ -689,6 +689,31 @@ fn invalid(message: &'static str) -> io::Error {
 fn denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
+
+/// Recompute the header and entry checksums of a stored index in place, so a
+/// damaged index passes every checksum and reaches the structural checks.
+#[cfg(any(test, fuzzing))]
+pub(crate) fn reseal(bytes: &mut [u8]) {
+    if bytes.len() < HEADER {
+        return;
+    }
+    let checksum = crc32c(&bytes[..48]);
+    bytes[48..HEADER].copy_from_slice(&checksum.to_le_bytes());
+    let end = bytes.len().saturating_sub(END.len());
+    let mut pos = HEADER;
+    while pos + ENTRY <= end {
+        let value_len = u32::from_le_bytes(bytes[pos + 20..pos + 24].try_into().unwrap()) as usize;
+        let Some(next) = (pos + ENTRY)
+            .checked_add(value_len)
+            .filter(|&next| next <= end)
+        else {
+            return;
+        };
+        let checksum = projection_crc(&bytes[pos..pos + 24], &bytes[pos + ENTRY..next]);
+        bytes[pos + 24..pos + ENTRY].copy_from_slice(&checksum.to_le_bytes());
+        pos = next;
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

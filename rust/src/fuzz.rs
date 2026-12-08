@@ -1,12 +1,14 @@
 //! Entry points for the `cargo fuzz` targets in `rust/fuzz`.
+//!
+//! The crafted event files in `tests/data/crafted-events` run through every
+//! entry point under `cargo test`, and serve as a seed folder for `cargo fuzz`.
 
 use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::disk_index::DiskIndex;
+use crate::disk_index::{self, DiskIndex};
 use crate::event::{self, cache};
 use crate::source::Root;
 use crate::table::Format;
@@ -67,59 +69,71 @@ pub fn projection(data: &[u8]) {
     assert!(first == second, "projection does not round-trip");
 }
 
-/// Check that a damaged disk index never changes the rendered tree.
+/// Damage every stored disk index, then require the cached tree to stay readable.
 ///
-/// The first byte selects how many `(offset: u16, xor: u8)` edits follow; an
-/// edit with `xor` zero truncates the cache file at `offset`. The rest of the
-/// input is an event file with repaired framing.
+/// The first byte selects the count (low three bits) of three-byte edits that
+/// follow it, and with bit 3 a reseal of every checksum after the edits. An
+/// edit is a little-endian offset and an XOR mask; a zero mask truncates. A
+/// damaged index must give the uncached tree. A resealed index is trusted, so
+/// its tree may differ, but every file must still read at its stated length.
 pub fn disk_index(data: &[u8]) {
     let Some((&count, rest)) = data.split_first() else {
         return;
     };
     let (program, events) = rest.split_at((3 * usize::from(count % 8)).min(rest.len()));
     let options = options(data);
-    let run = Run::new(&reframe(events));
+    let (run, index, expected) = warmed(&reframe(events), &options);
+    for path in run.cached() {
+        let mut bytes = fs::read(&path).expect("read cache file");
+        edit(&mut bytes, program);
+        if count & 8 != 0 {
+            disk_index::reseal(&mut bytes);
+        }
+        fs::write(&path, bytes).expect("write cache file");
+    }
+    for _ in 0..2 {
+        let tree = flatten(
+            &run.refresh(&mut LiveIndex::default(), Some(&index), &options)
+                .expect("cached refresh"),
+        );
+        assert!(
+            count & 8 != 0 || tree == expected,
+            "damaged disk index changed the tree"
+        );
+    }
+}
+
+/// Store the disk index of one event file, and return the uncached tree.
+fn warmed(events: &[u8], options: &Options) -> (Run, DiskIndex, Vec<(String, Vec<u8>)>) {
+    let run = Run::new(events);
     let expected = flatten(
-        &run.refresh(&mut LiveIndex::default(), None, &options)
+        &run.refresh(&mut LiveIndex::default(), None, options)
             .expect("uncached refresh"),
     );
     let index = run.index();
     let root = run.root();
-    let shards = run.shards(&root);
     {
         let build = index.begin().expect("begin").expect("build lock");
-        for shard in &shards {
+        for shard in &run.shards(&root) {
             view::warm_shard(&root.source(shard).expect("source"), &build, || Ok(()))
                 .expect("warm shard");
         }
     }
-    for path in run.cached() {
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .expect("open cache file");
-        let len = file.metadata().expect("cache metadata").len();
-        for edit in program.chunks_exact(3) {
-            let offset = u64::from(u16::from_le_bytes([edit[0], edit[1]])) % len.max(1);
-            if edit[2] == 0 {
-                file.set_len(offset).expect("truncate cache file");
-            } else {
-                let mut byte = [0];
-                if file.read_at(&mut byte, offset).expect("read cache byte") == 1 {
-                    file.write_all_at(&[byte[0] ^ edit[2]], offset)
-                        .expect("write cache byte");
-                }
-            }
+    (run, index, expected)
+}
+
+fn edit(bytes: &mut Vec<u8>, program: &[u8]) {
+    for edit in program.chunks_exact(3) {
+        if bytes.is_empty() {
+            return;
+        }
+        let offset = usize::from(u16::from_le_bytes([edit[0], edit[1]])) % bytes.len();
+        if edit[2] == 0 {
+            bytes.truncate(offset);
+        } else {
+            bytes[offset] ^= edit[2];
         }
     }
-    let cached = run
-        .refresh(&mut LiveIndex::default(), Some(&index), &options)
-        .expect("cached refresh");
-    assert!(
-        flatten(&cached) == expected,
-        "damaged disk index changed the tree"
-    );
 }
 
 fn options(data: &[u8]) -> Options {
@@ -292,4 +306,74 @@ fn spanned(span: &Span) -> Vec<u8> {
         .read(&mut bytes, span.offset)
         .expect("span is readable");
     bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn corpus() -> Vec<(String, Vec<u8>)> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/data/crafted-events");
+        let mut cases: Vec<_> = fs::read_dir(&dir)
+            .expect("list crafted events")
+            .map(|entry| {
+                let path = entry.expect("crafted event").path();
+                let name = path
+                    .file_name()
+                    .expect("name")
+                    .to_string_lossy()
+                    .into_owned();
+                (name, fs::read(&path).expect("read crafted event"))
+            })
+            .collect();
+        cases.sort();
+        assert!(cases.len() > 1000, "crafted corpus is missing");
+        cases
+    }
+
+    fn each(check: impl Fn(&[u8])) {
+        for (name, data) in corpus() {
+            if let Err(panic) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&data)))
+            {
+                eprintln!("crafted case {name} failed");
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
+    fn payloads(mut data: &[u8]) -> Vec<&[u8]> {
+        let mut out = Vec::new();
+        while data.len() >= 16 {
+            let len = usize::try_from(u64::from_le_bytes(data[..8].try_into().expect("length")))
+                .expect("crafted length fits");
+            out.push(&data[12..12 + len]);
+            data = &data[16 + len..];
+        }
+        out
+    }
+
+    #[test]
+    fn crafted_events_render() {
+        each(super::render);
+    }
+
+    #[test]
+    fn crafted_events_append() {
+        each(super::append);
+    }
+
+    #[test]
+    fn crafted_records_project() {
+        each(|data| payloads(data).into_iter().for_each(super::projection));
+    }
+
+    #[test]
+    fn crafted_events_survive_a_damaged_disk_index() {
+        each(|data| {
+            super::disk_index(&[[0].as_slice(), data].concat());
+            super::disk_index(&[[2, 0x30, 0, 0xff, 0x20, 1, 0].as_slice(), data].concat());
+        });
+    }
 }
