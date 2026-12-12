@@ -7,7 +7,7 @@ from importlib import import_module
 from io import BytesIO
 from typing import Any
 
-import meteorjson
+import msgspec
 import numpy as np
 
 from tboardfs.decode import _Decode
@@ -18,17 +18,10 @@ from tboardfs.model import EventFileCache
 _HISTOGRAM_PERCENTILES = tuple(point / 100 for point in NORMAL_HISTOGRAM_BPS)
 _NARROW_COLUMNS = frozenset({"value", "bucket_left", "bucket_right", "count"})
 
-# Two-space indents, keys such as numbers as text, a final newline, and
-# NumPy arrays that json_value lets through.
-_JSON_OPTIONS = (
-    meteorjson.OPT_INDENT_2
-    | meteorjson.OPT_NON_STR_KEYS
-    | meteorjson.OPT_APPEND_NEWLINE
-    | meteorjson.OPT_SERIALIZE_NUMPY
-)
-# Native number types that meteorjson writes as the same value, much faster than
-# NumPy text. meteorjson writes float16 with float32 digits, and booleans as JSON.
-_METEORJSON_NUMBERS = frozenset(
+_ENCODER = msgspec.json.Encoder()
+# Number types whose list text is the value that pandas reads back, much faster
+# than NumPy text. Float16 and booleans have another spelling in pandas.
+_FAST_NUMBERS = frozenset(
     np.dtype(name)
     for name in (
         "float64",
@@ -43,8 +36,8 @@ _METEORJSON_NUMBERS = frozenset(
         "uint8",
     )
 )
-# The native types that meteorjson writes as JSON lists of their values.
-_JSON_NUMBERS = _METEORJSON_NUMBERS | {np.dtype("float16"), np.dtype("bool")}
+# The number types that are JSON lists of their values.
+_JSON_NUMBERS = _FAST_NUMBERS | {np.dtype("float16"), np.dtype("bool")}
 
 
 def export_table(series: dict[str, np.ndarray], fmt: str) -> bytes:
@@ -133,13 +126,13 @@ class _TableExport:
             return text
         columns = [_TableExport.json_column(values) for values in series.values()]
         rows = [dict(zip(series, cells, strict=True)) for cells in zip(*columns)]
-        return meteorjson.dumps(rows, option=_JSON_OPTIONS)
+        return _TableExport.indented(rows)
 
     @staticmethod
     def number_json(series: dict[str, np.ndarray]) -> bytes | None:
         """Return a table of number columns as JSON rows, or None.
 
-        The bytes are those that meteorjson writes for a list of row objects, but
+        The bytes are those that indented writes for a list of row objects, but
         the text is built from the text of each column: an object for each
         row costs more than the rest of the work. A table with other columns
         gives None.
@@ -160,7 +153,7 @@ class _TableExport:
         for index, (name, cells) in enumerate(zip(series, columns, strict=True)):
             start = "  {\n    " if index == 0 else ",\n    "
             parts[2 * index :: width] = [
-                start + meteorjson.dumps(name).decode() + ": "
+                start + _ENCODER.encode(name).decode() + ": "
             ] * rows
             parts[2 * index + 1 :: width] = cells[:rows]
         parts[width - 1 :: width] = [cell + "\n  },\n" for cell in columns[-1][:rows]]
@@ -176,24 +169,21 @@ class _TableExport:
         stays null; an infinity becomes its text.
         """
         if values.dtype.kind != "f":
-            return _TableExport.meteorjson_cells(values)
-        cells = _TableExport.meteorjson_cells(shortest(values))
+            return _TableExport.list_cells(values)
+        cells = _TableExport.list_cells(shortest(values))
         for index in np.flatnonzero(np.isinf(values)).tolist():
             cells[index] = '"Infinity"' if values[index] > 0 else '"-Infinity"'
         return cells
 
     @staticmethod
-    def meteorjson_cells(values: np.ndarray) -> list[str]:
-        """Return the meteorjson text of each value of a 1-D number array.
+    def list_cells(values: np.ndarray) -> list[str]:
+        """Return the JSON text of each value of a 1-D number array.
 
-        meteorjson writes NaN and the infinities as null.
+        NaN and the infinities are null. A float prints float64 digits.
         """
         if not len(values):
             return []
-        text = meteorjson.dumps(
-            np.ascontiguousarray(values), option=meteorjson.OPT_SERIALIZE_NUMPY
-        )
-        return text[1:-1].decode().split(",")
+        return _ENCODER.encode(values.tolist())[1:-1].decode().split(",")
 
     @staticmethod
     def json_column(values: np.ndarray) -> list[object]:
@@ -214,9 +204,9 @@ class _TableExport:
         1e-5 for 1e-05, but it reads back as the same value. NaN and the
         infinities are spelled as pandas spells them.
         """
-        if values.dtype not in _METEORJSON_NUMBERS:
+        if values.dtype not in _FAST_NUMBERS:
             return list(values.astype(str))
-        cells = _TableExport.meteorjson_cells(values)
+        cells = _TableExport.list_cells(shortest(values))
         for index in np.flatnonzero(~np.isfinite(values)).tolist():
             cells[index] = str(values[index])
         return cells
@@ -229,25 +219,29 @@ class _TableExport:
         "-Infinity"). Bytes that are UTF-8 become text; other bytes become
         ``{"base64": ...}``. Text is UTF-8.
         """
-        value = _TableExport.json_value(data, "NaN")
-        return meteorjson.dumps(value, option=_JSON_OPTIONS)
+        return _TableExport.indented(_TableExport.json_value(data, "NaN"))
 
     @staticmethod
-    def json_array(values: np.ndarray) -> np.ndarray | None:
-        """Return an array that meteorjson writes as the list of its values, or None.
+    def indented(value: object) -> bytes:
+        """Write JSON types as UTF-8 JSON with two-space indents and a final newline.
 
-        meteorjson writes an array much faster than the list of its values. A
-        narrow float becomes the float64 values of its shortest digits, as
-        meteorjson spells float32 numbers in another style than float64. An
+        Integer and float keys become their text.
+        """
+        return msgspec.json.format(_ENCODER.encode(value), indent=2) + b"\n"
+
+    @staticmethod
+    def json_array(values: np.ndarray) -> list[Any] | None:
+        """Return the nested list of a finite number array, or None.
+
+        A narrow float becomes the float64 value of its shortest digits. An
         array with NaN or an infinity gives None, as it needs their spelling.
         """
         if values.ndim == 0 or values.dtype not in _JSON_NUMBERS:
             return None
-        if values.dtype.kind == "f" and values.size:
-            if not np.isfinite(values).all():
-                return None
-            values = shortest(values)
-        return np.ascontiguousarray(values)
+        if values.dtype.kind == "f" and not np.isfinite(values).all():
+            return None
+        array: list[Any] = shortest(values).tolist()
+        return array
 
     @staticmethod
     def json_value(value: object, nan: str | None) -> object:

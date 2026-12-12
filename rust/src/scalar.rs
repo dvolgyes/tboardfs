@@ -367,7 +367,8 @@ fn render_text<'a>(
                     if column == 4 && dtype == Dtype::F16 {
                         write_half(&mut out, n)?;
                     } else if column == 4 && dtype == Dtype::F32 {
-                        out.extend_from_slice(ryu.format_finite(n as f32).as_bytes());
+                        let single = shortest(n, Precision::Single);
+                        out.extend_from_slice(ryu.format_finite(single).as_bytes());
                     } else {
                         out.extend_from_slice(ryu.format_finite(n).as_bytes());
                     }

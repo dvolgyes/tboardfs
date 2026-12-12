@@ -214,19 +214,10 @@ fn brain_bits(value: f64) -> u16 {
     ((single + 0x7fff + ((single >> 16) & 1)) >> 16) as u16
 }
 
-/// Write a finite f64 as meteorjson does: ryu's shortest text, with a sign on
-/// a positive exponent.
+/// Write a finite f64 as ryu's shortest text, as msgspec writes it.
 pub(crate) fn write_json(output: &mut Vec<u8>, value: f64) {
     let mut buffer = ryu::Buffer::new();
-    let text = buffer.format_finite(value);
-    match text.split_once('e') {
-        Some((mantissa, exponent)) if !exponent.starts_with('-') => {
-            output.extend_from_slice(mantissa.as_bytes());
-            output.extend_from_slice(b"e+");
-            output.extend_from_slice(exponent.as_bytes());
-        }
-        _ => output.extend_from_slice(text.as_bytes()),
-    }
+    output.extend_from_slice(buffer.format_finite(value).as_bytes());
 }
 
 pub(crate) fn half_bits(value: f64) -> u16 {

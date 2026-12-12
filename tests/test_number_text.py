@@ -50,10 +50,10 @@ TYPES = {
     "uint64": (23, np.array([0, 2**64 - 1], "<u8"), "uint64", None),
 }
 DIGITS = {
-    "float32": ["-3.4028235e+38", "-0.1", "1e-45", "1.1754944e-38", "0.33333334"],
-    "float64": ["-1.7976931348623157e+308", "-0.1", "5e-324"],
+    "float32": ["-3.4028235e38", "-0.1", "1e-45", "1.1754944e-38", "0.33333334"],
+    "float64": ["-1.7976931348623157e308", "-0.1", "5e-324"],
     "float16": ["-65500.0", "-0.1", "6e-8", "0.00006104", "0.3333", "65500.0"],
-    "bfloat16": ["-3.39e+38", "-0.1", "9e-41", "1.18e-38", "0.334", "3.39e+38"],
+    "bfloat16": ["-3.39e38", "-0.1", "9e-41", "1.18e-38", "0.334", "3.39e38"],
     "complex64": ["0.1", "-0.1"],
     "complex128": ["0.1", "-0.1"],
     "bool": ["false", "true"],
@@ -139,8 +139,8 @@ def test_special_floats_are_spelled_out(
 
 
 F16_CRC = 3_817_714_550
-BF16_CRC = 2_898_605_520
-F32_CRC = 3_297_787_205
+BF16_CRC = 3_826_807_644
+F32_CRC = 720_084_714
 PATTERNS = np.arange(1 << 16, dtype="<u4")
 EVERY = {
     "float16": (DT_HALF, PATTERNS.astype("<u2").view("<f2"), 5, F16_CRC),
@@ -210,6 +210,27 @@ def test_a_scalar_has_the_digits_of_its_type(
     text = _read(fs, f"/scalars/many.{fmt}").decode()
 
     assert TOKEN.findall(text)[-1] == "0.1"
+
+
+@pytest.mark.parametrize("fmt", ["tsv", "json"])
+@pytest.mark.parametrize("dtype", [None, 1])
+@pytest.mark.parametrize(
+    ("value", "expected"), [(-8e-6, "-8e-6"), (9.007199e15, "9007199000000000.0")]
+)
+def test_a_float32_scalar_has_the_float64_layout(
+    tmp_path: Path, value: float, expected: str, dtype: int | None, fmt: str
+) -> None:
+    """Both backends write a float32 with the float64 layout of its digits."""
+    if dtype is None:
+        event = compat_pb2.Event(step=1, wall_time=1.0)
+        event.summary.value.add(tag="many", simple_value=value)
+        fs = _mount(tmp_path, _frame(event.SerializeToString()))
+    else:
+        fs = _tensor_files(tmp_path, dtype, np.array(value, "<f4"), "scalars")
+
+    text = _read(fs, f"/scalars/many.{fmt}").decode()
+
+    assert TOKEN.findall(text)[-1] == expected
 
 
 @pytest.mark.parametrize(

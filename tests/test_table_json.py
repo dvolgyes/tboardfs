@@ -1,6 +1,6 @@
-"""JSON tables have the bytes that meteorjson writes for a list of row objects."""
+"""JSON tables have the bytes that msgspec writes for a list of row objects."""
 
-import meteorjson
+import msgspec
 import numpy as np
 import pytest
 
@@ -12,13 +12,7 @@ EXTREMES = [np.nan, np.inf, -np.inf, -0.0, 5e-324, 1.7976931348623157e308, 1e16]
 def _rows(series: dict[str, np.ndarray]) -> bytes:
     columns = [_TableExport.json_column(values) for values in series.values()]
     rows = [dict(zip(series, cells, strict=True)) for cells in zip(*columns)]
-    return meteorjson.dumps(
-        rows,
-        option=meteorjson.OPT_INDENT_2
-        | meteorjson.OPT_NON_STR_KEYS
-        | meteorjson.OPT_APPEND_NEWLINE
-        | meteorjson.OPT_SERIALIZE_NUMPY,
-    )
+    return msgspec.json.format(msgspec.json.encode(rows), indent=2) + b"\n"
 
 
 def _table(rows: int, dtype: str) -> dict[str, np.ndarray]:

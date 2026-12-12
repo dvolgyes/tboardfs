@@ -2102,8 +2102,8 @@ mod tests {
     const F16: [u16; 6] = [0xfbff, 0xae66, 0x0001, 0x0400, 0x3555, 0x7bff];
     const BF16: [u16; 6] = [0xff7f, 0xbdcd, 0x0001, 0x0080, 0x3eab, 0x7f7f];
     const F16_CRC: u32 = 3_817_714_550;
-    const BF16_CRC: u32 = 2_898_605_520;
-    const F32_CRC: u32 = 3_297_787_205;
+    const BF16_CRC: u32 = 3_826_807_644;
+    const F32_CRC: u32 = 720_084_714;
 
     fn le<T: Copy, const N: usize>(values: &[T], bytes: impl Fn(T) -> [u8; N]) -> Vec<u8> {
         values.iter().flat_map(|&value| bytes(value)).collect()
@@ -2173,7 +2173,7 @@ mod tests {
                 "float32",
                 le(&f32s, f32::to_le_bytes),
                 &[
-                    "-3.4028235e+38",
+                    "-3.4028235e38",
                     "-0.1",
                     "1e-45",
                     "1.1754944e-38",
@@ -2184,7 +2184,7 @@ mod tests {
                 2,
                 "float64",
                 le(&f64s, f64::to_le_bytes),
-                &["-1.7976931348623157e+308", "-0.1", "5e-324"],
+                &["-1.7976931348623157e308", "-0.1", "5e-324"],
             ),
             (3, "int32", i32s.clone(), &["-2147483648", "2147483647"]),
             (4, "uint8", vec![0, 255], &["0", "255"]),
@@ -2210,14 +2210,7 @@ mod tests {
                 DT_BFLOAT16,
                 "bfloat16",
                 le(&BF16, u16::to_le_bytes),
-                &[
-                    "-3.39e+38",
-                    "-0.1",
-                    "9e-41",
-                    "1.18e-38",
-                    "0.334",
-                    "3.39e+38",
-                ],
+                &["-3.39e38", "-0.1", "9e-41", "1.18e-38", "0.334", "3.39e38"],
             ),
             (15, "int16", i16s, &["-32768", "32767"]),
             (16, "uint16", u16s.clone(), &["0", "65535"]),
@@ -2516,6 +2509,22 @@ mod tests {
     }
 
     #[test]
+    fn a_float32_scalar_has_the_float64_layout() {
+        for (value, expected) in [(-8e-6_f32, "-8e-6"), (9.007_199e15, "9007199000000000.0")] {
+            for dtype in [None, Some(1)] {
+                for format in ["tsv", "json"] {
+                    let text = scalar_text(dtype, &value.to_le_bytes(), format);
+                    assert_eq!(
+                        numbers(&text).last(),
+                        Some(&expected),
+                        "{dtype:?} {format}: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_pr_curve_has_the_digits_of_its_type() {
         let cases = [
             (1, le(&[0.1_f32; 6], f32::to_le_bytes)),
@@ -2796,7 +2805,7 @@ mod tests {
             (27, 3_025_749_591),
             (28, 1_972_262_217),
             (33, 4_268_453_081),
-            (34, 3_066_668_651),
+            (34, 1_394_020_758),
         ];
         let patterns: Vec<u8> = (0..=255).collect();
         for (dtype, crc) in crcs {
