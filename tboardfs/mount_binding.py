@@ -1,5 +1,6 @@
 """Encode TensorBoardFS stat attributes for the mfusepy mount."""
 
+import ctypes
 from collections.abc import Callable
 from functools import lru_cache
 
@@ -13,7 +14,7 @@ class MountBinding(mfusepy.FUSE):  # type: ignore[misc]
     """Encode stat results and start indexing after FUSE initialization."""
 
     operations: MountedTensorBoardFS
-    _stat_cache: Callable[[_FileAttributes, bool], mfusepy.c_stat]
+    _stat_cache: Callable[[_FileAttributes, bool], ctypes.Structure]
 
     def __init__(
         self,
@@ -27,21 +28,21 @@ class MountBinding(mfusepy.FUSE):  # type: ignore[misc]
 
     def _init(
         self,
-        conn: mfusepy.FuseConnInfoPointer,
+        conn: mfusepy.FuseConnInfoPointer | None,
         config: mfusepy.FuseConfigPointer | None,
     ) -> None:
         super()._init(conn, config)
         self.operations._start_index_warmup()
 
     @staticmethod
-    def _encode_stat(attrs: _FileAttributes, use_ns: bool) -> mfusepy.c_stat:
-        st = mfusepy.c_stat()
+    def _encode_stat(attrs: _FileAttributes, use_ns: bool) -> ctypes.Structure:
+        st: ctypes.Structure = mfusepy.c_stat()
         mfusepy.set_st_attrs(st, attrs.as_dict(), use_ns=use_ns)
         return st
 
     def _resolve_stat(
         self, path: bytes | None, fip: mfusepy.fuse_fi_p | None
-    ) -> mfusepy.c_stat:
+    ) -> ctypes.Structure:
         decoded = None if path is None else path.decode(self.encoding, self.errors)
         handles = (fip.contents.fh,) if fip else ()
         return self._stat_cache(
