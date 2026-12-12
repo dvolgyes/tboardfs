@@ -22,20 +22,16 @@ fn sum_counts(buckets: &[[f64; 3]]) -> f64 {
         let (left, right) = buckets.split_at(midpoint);
         return sum_counts(left) + sum_counts(right);
     }
-    let mut groups = buckets.chunks_exact(8);
+    let (groups, rest) = buckets.as_chunks::<8>();
     let mut lanes = std::array::from_fn::<_, 8, _>(|lane| buckets[lane][2]);
-    groups.next();
-    for group in groups.by_ref() {
+    for group in &groups[1..] {
         for (sum, bucket) in lanes.iter_mut().zip(group) {
             *sum += bucket[2];
         }
     }
     let sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
         + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
-    groups
-        .remainder()
-        .iter()
-        .fold(sum, |sum, bucket| sum + bucket[2])
+    rest.iter().fold(sum, |sum, bucket| sum + bucket[2])
 }
 
 fn search_right(weights: &[f64], point: f64) -> usize {

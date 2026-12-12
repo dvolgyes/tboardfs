@@ -397,15 +397,17 @@ fn dtype_enum(value: &Value) -> Option<u64> {
     if value.as_bool() == Some(true) {
         return Some(1);
     }
-    if let Some(number) = value.as_u64() {
-        if valid_dtype(number) {
-            return Some(number);
-        }
+    if let Some(number) = value.as_u64()
+        && valid_dtype(number)
+    {
+        return Some(number);
     }
-    if let Some(number) = value.as_f64() {
-        if number.fract() == 0.0 && number >= 0.0 && valid_dtype(number as u64) {
-            return Some(number as u64);
-        }
+    if let Some(number) = value.as_f64()
+        && number.fract() == 0.0
+        && number >= 0.0
+        && valid_dtype(number as u64)
+    {
+        return Some(number as u64);
     }
     let name = value.as_str()?;
     let (base, is_ref) = name

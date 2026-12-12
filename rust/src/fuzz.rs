@@ -123,7 +123,7 @@ fn warmed(events: &[u8], options: &Options) -> (Run, DiskIndex, Vec<(String, Vec
 }
 
 fn edit(bytes: &mut Vec<u8>, program: &[u8]) {
-    for edit in program.chunks_exact(3) {
+    for edit in program.as_chunks::<3>().0 {
         if bytes.is_empty() {
             return;
         }

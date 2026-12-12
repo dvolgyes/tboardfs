@@ -123,7 +123,7 @@ impl Packed {
             Self::Fixed32 => 4,
             Self::Fixed64 => 8,
         };
-        if data.len() % width == 0 {
+        if data.len().is_multiple_of(width) {
             Ok(())
         } else {
             Err(Error::UnexpectedEndOfBuffer)

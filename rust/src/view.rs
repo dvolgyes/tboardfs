@@ -2719,8 +2719,10 @@ mod tests {
                 let dir = served(&value("tensors", &tensor(dtype, &dims, &body)));
                 let (header, data) = npy_bytes(&dir, "tensors/many/000001.npy");
                 let found: Vec<u32> = data
-                    .chunks_exact(4)
-                    .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| u32::from_le_bytes(*bytes))
                     .collect();
                 assert!(header.contains("'<f4'"), "{header}");
                 assert_eq!(found, expected, "dtype {dtype}");

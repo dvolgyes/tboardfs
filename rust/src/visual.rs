@@ -99,7 +99,8 @@ fn iso_brand(data: &[u8]) -> Option<&'static str> {
     }
     let (mut avif, mut heic, mut heif, mut audio, mut mov, mut mp4) =
         (false, false, false, false, false, false);
-    let brands = std::iter::once(&data[head..head + 4]).chain(data[head + 8..size].chunks_exact(4));
+    let major = data[head..].first_chunk::<4>()?;
+    let brands = std::iter::once(major).chain(data[head + 8..size].as_chunks::<4>().0);
     for brand in brands {
         match brand {
             b"avif" | b"avis" => avif = true,
@@ -405,7 +406,7 @@ mod tests {
         ps[3] = 0xb3;
         assert_eq!(extension(&ps), None);
         let mut ts = [0; 5 * 192];
-        for packet in ts.chunks_exact_mut(192) {
+        for packet in ts.as_chunks_mut::<192>().0 {
             packet[4] = 0x47;
             packet[7] = 0x10;
         }

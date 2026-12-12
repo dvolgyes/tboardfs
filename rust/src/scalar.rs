@@ -532,7 +532,7 @@ mod tests {
         assert_eq!(archive.len(), COLUMNS.len());
         for (index, (_, name, dtype)) in COLUMNS.into_iter().enumerate() {
             let mut entry = archive.by_index(index).unwrap();
-            assert_eq!(entry.name(), name);
+            assert_eq!(entry.name().unwrap(), name);
             assert_eq!(entry.compression(), zip::CompressionMethod::Stored);
             let mut bytes = Vec::new();
             entry.read_to_end(&mut bytes).unwrap();

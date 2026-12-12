@@ -49,10 +49,10 @@ impl<'a> Evidence<'a> {
             }
             _ => return,
         };
-        if let Some(slot) = slot {
-            if slot.replace(member).is_some() {
-                self.duplicate = true;
-            }
+        if let Some(slot) = slot
+            && slot.replace(member).is_some()
+        {
+            self.duplicate = true;
         }
     }
 
@@ -270,7 +270,7 @@ fn xml_utf8(bytes: &[u8]) -> Option<Cow<'_, str>> {
         if body.len() % 2 != 0 {
             return None;
         }
-        let units = body.chunks_exact(2).map(|pair| {
+        let units = body.as_chunks::<2>().0.iter().map(|pair| {
             if little {
                 u16::from_le_bytes([pair[0], pair[1]])
             } else {

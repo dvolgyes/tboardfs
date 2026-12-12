@@ -775,11 +775,11 @@ fn value<'a>(
     }
     let mut bound = None;
     if let Some(replay) = inherited {
-        if let Some(((value, binding), rest)) = replay.split_first() {
-            if std::ptr::eq(data, *value) {
-                bound = Some(*binding);
-                *replay = rest;
-            }
+        if let Some(((value, binding), rest)) = replay.split_first()
+            && std::ptr::eq(data, *value)
+        {
+            bound = Some(*binding);
+            *replay = rest;
         }
     } else {
         metadata.push(MetadataHint {
@@ -871,18 +871,17 @@ fn value<'a>(
         Value::Tensor
             if tensor.dtype == DT_STRING || Media::plugin(plugin) == Some(Media::Video) =>
         {
-            if let Some(data) = tensor.first_string {
-                if let Some(kind) =
+            if let Some(data) = tensor.first_string
+                && let Some(kind) =
                     GraphKind::plugin(plugin).filter(|kind| kind.enabled(plugin_content))
-                {
-                    items.push(Item::GraphSummary {
-                        kind,
-                        tag: name,
-                        data,
-                        value_ordinal: ordinal,
-                    });
-                    return Ok(());
-                }
+            {
+                items.push(Item::GraphSummary {
+                    kind,
+                    tag: name,
+                    data,
+                    value_ordinal: ordinal,
+                });
+                return Ok(());
             }
             let kind = Media::plugin(plugin).or_else(|| {
                 (plugin.is_empty()
@@ -1083,7 +1082,7 @@ impl LegacyHistogram {
         } else {
             &mut self.limits
         };
-        if data.len() % 8 != 0 {
+        if !data.len().is_multiple_of(8) {
             return Err(Error::UnexpectedEndOfBuffer);
         }
         let mut wire = Wire::new(data);
@@ -1207,7 +1206,7 @@ impl Repeated {
                 self.add(wire.varint()?, 1);
             }
         } else {
-            if data.len() % width != 0 {
+            if !data.len().is_multiple_of(width) {
                 return Err(Error::UnexpectedEndOfBuffer);
             }
             let first = if width == 4 {
@@ -1359,7 +1358,7 @@ impl<'a> Tensor<'a> {
             }
             if self.dtype == 14 {
                 let mut data = Vec::with_capacity(byte_count);
-                for bits in self.content.chunks_exact(2) {
+                for bits in self.content.as_chunks::<2>().0 {
                     data.extend_from_slice(&[0, 0, bits[0], bits[1]]);
                 }
                 Cow::Owned(data)

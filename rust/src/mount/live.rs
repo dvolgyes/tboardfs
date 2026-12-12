@@ -191,12 +191,11 @@ impl Indexer {
         let warm =
             |(_, source): &(&Shard, Source)| view::warm_shard(source, &build, || self.checkpoint());
         let report = |shard: &Shard, result: io::Result<()>| {
-            if let Err(err) = result {
-                if err.kind() != io::ErrorKind::Interrupted
-                    || !self.activity.state.lock().unwrap().stopped
-                {
-                    log::warn!("prefetch {}: {err}", shard.path.display());
-                }
+            if let Err(err) = result
+                && (err.kind() != io::ErrorKind::Interrupted
+                    || !self.activity.state.lock().unwrap().stopped)
+            {
+                log::warn!("prefetch {}: {err}", shard.path.display());
             }
         };
         if jobs.len() == 1 {

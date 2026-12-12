@@ -89,9 +89,9 @@ fn glb(data: &[u8]) -> bool {
     }
     let size = le32(&data[12..16]) as usize;
     le32(&data[8..12]) as usize == data.len()
-        && data.len() % 4 == 0
+        && data.len().is_multiple_of(4)
         && (4..=data.len() - 20).contains(&size)
-        && size % 4 == 0
+        && size.is_multiple_of(4)
         && data[20..20 + size.min(64)]
             .trim_ascii_start()
             .starts_with(b"{")
@@ -153,12 +153,12 @@ fn arrow(data: &[u8]) -> bool {
     }
     let end = data.len() - 10;
     let size = le32(&data[end..end + 4]) as usize;
-    if !(8..=end - 8).contains(&size) || (end - size) % 8 != 0 {
+    if !(8..=end - 8).contains(&size) || !(end - size).is_multiple_of(8) {
         return false;
     }
     let start = end - size;
     let root = le32(&data[start..start + 4]) as usize;
-    (4..=size - 4).contains(&root) && root % 4 == 0
+    (4..=size - 4).contains(&root) && root.is_multiple_of(4)
 }
 
 fn hdf(data: &[u8]) -> bool {
@@ -188,7 +188,7 @@ fn sqlite(data: &[u8]) -> Option<&'static str> {
     };
     if page_size < 512
         || !page_size.is_power_of_two()
-        || data.len() % page_size != 0
+        || !data.len().is_multiple_of(page_size)
         || !matches!(data[18], 1 | 2)
         || !matches!(data[19], 1 | 2)
         || usize::from(data[20]) > page_size - 480
@@ -216,7 +216,7 @@ fn mat(data: &[u8]) -> bool {
     let size = word(&data[132..136]) as usize;
     size <= data.len() - 136
         && match kind {
-            14 => size >= 16 && size % 8 == 0,
+            14 => size >= 16 && size.is_multiple_of(8),
             15 => size >= 8 && data[136] == 0x78,
             _ => false,
         }
@@ -413,7 +413,7 @@ fn xz(data: &[u8]) -> bool {
     while end >= limit && data[end - 4..end] == [0; 4] {
         end -= 4;
     }
-    if end < 32 || end % 4 != 0 || &data[end - 2..end] != b"YZ" {
+    if end < 32 || !end.is_multiple_of(4) || &data[end - 2..end] != b"YZ" {
         return false;
     }
     let flags = &data[6..8];
@@ -435,9 +435,9 @@ fn stl(data: &[u8]) -> bool {
         return false;
     }
     let mut nondegenerate = false;
-    for facet in data[84..].chunks_exact(50) {
+    for facet in data[84..].as_chunks::<50>().0 {
         let mut coords = [0.0; 12];
-        for (value, word) in coords.iter_mut().zip(facet.chunks_exact(4)) {
+        for (value, word) in coords.iter_mut().zip(facet.as_chunks::<4>().0) {
             let float = f32::from_bits(le32(word));
             if !float.is_finite() {
                 return false;

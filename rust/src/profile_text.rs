@@ -171,10 +171,10 @@ fn write_scalar(out: &mut Capped, kind: &Kind, value: &Value) -> fmt::Result {
         Value::String(value) => write_quoted(out, value.as_bytes(), true),
         Value::Bytes(value) => write_quoted(out, value, false),
         Value::EnumNumber(value) => {
-            if let Kind::Enum(enumeration) = kind {
-                if let Some(symbol) = enumeration.get_value(*value) {
-                    return out.write_str(symbol.name());
-                }
+            if let Kind::Enum(enumeration) = kind
+                && let Some(symbol) = enumeration.get_value(*value)
+            {
+                return out.write_str(symbol.name());
             }
             write!(out, "{value}")
         }
