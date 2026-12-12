@@ -214,7 +214,7 @@ fn brain_bits(value: f64) -> u16 {
     ((single + 0x7fff + ((single >> 16) & 1)) >> 16) as u16
 }
 
-/// Write a finite f64 as orjson does: ryu's shortest text, with a sign on
+/// Write a finite f64 as meteorjson does: ryu's shortest text, with a sign on
 /// a positive exponent.
 pub(crate) fn write_json(output: &mut Vec<u8>, value: f64) {
     let mut buffer = ryu::Buffer::new();

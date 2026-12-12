@@ -1,7 +1,7 @@
-"""JSON tables have the bytes that orjson writes for a list of row objects."""
+"""JSON tables have the bytes that meteorjson writes for a list of row objects."""
 
+import meteorjson
 import numpy as np
-import orjson
 import pytest
 
 from tboardfs.tables import _TableExport, export_table
@@ -12,12 +12,12 @@ EXTREMES = [np.nan, np.inf, -np.inf, -0.0, 5e-324, 1.7976931348623157e308, 1e16]
 def _rows(series: dict[str, np.ndarray]) -> bytes:
     columns = [_TableExport.json_column(values) for values in series.values()]
     rows = [dict(zip(series, cells, strict=True)) for cells in zip(*columns)]
-    return orjson.dumps(
+    return meteorjson.dumps(
         rows,
-        option=orjson.OPT_INDENT_2
-        | orjson.OPT_NON_STR_KEYS
-        | orjson.OPT_APPEND_NEWLINE
-        | orjson.OPT_SERIALIZE_NUMPY,
+        option=meteorjson.OPT_INDENT_2
+        | meteorjson.OPT_NON_STR_KEYS
+        | meteorjson.OPT_APPEND_NEWLINE
+        | meteorjson.OPT_SERIALIZE_NUMPY,
     )
 
 

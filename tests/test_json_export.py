@@ -6,8 +6,8 @@ import math
 from pathlib import Path
 from typing import Any
 
+import meteorjson
 import numpy as np
-import orjson
 import pytest
 from test_incremental_parse import _files, _frame
 
@@ -134,9 +134,9 @@ def test_document_arrays_are_written_as_their_lists(
 ) -> None:
     """A finite array is written as the shortest digits of its type, in any layout."""
     values = _finite(dtype, shape)
-    expected = orjson.dumps(
+    expected = meteorjson.dumps(
         {"values": shortest(values).tolist(), "column": shortest(values.T).tolist()},
-        option=orjson.OPT_INDENT_2 | orjson.OPT_APPEND_NEWLINE,
+        option=meteorjson.OPT_INDENT_2 | meteorjson.OPT_APPEND_NEWLINE,
     )
 
     assert _TableExport.json_document({"values": values, "column": values.T}) == (

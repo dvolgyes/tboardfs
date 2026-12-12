@@ -2,8 +2,8 @@
 
 from itertools import chain
 
+import meteorjson
 import numpy as np
-import orjson
 
 from tboardfs._step_schema import DISTRIBUTION, HISTOGRAM, schema
 from tboardfs.tables import _TableExport
@@ -30,9 +30,9 @@ def step_text(series: dict[str, np.ndarray], fmt: str) -> bytes | None:
     if any(column.tobytes() != column[:1].tobytes() * rows for column in values[:4]):
         return None
 
-    raw = orjson.dumps(
+    raw = meteorjson.dumps(
         [[column[0].item() for column in values[:4]], *values[4:]],
-        option=orjson.OPT_SERIALIZE_NUMPY,
+        option=meteorjson.OPT_SERIALIZE_NUMPY,
     )
     metadata, *columns = (part.split(",") for part in raw[2:-2].decode().split("],["))
     if b"null" in raw:

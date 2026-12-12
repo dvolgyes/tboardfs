@@ -7,8 +7,8 @@ from importlib import import_module
 from io import BytesIO
 from typing import Any
 
+import meteorjson
 import numpy as np
-import orjson
 
 from tboardfs.decode import _Decode
 from tboardfs.float_text import HALF, shortest
@@ -21,14 +21,14 @@ _NARROW_COLUMNS = frozenset({"value", "bucket_left", "bucket_right", "count"})
 # Two-space indents, keys such as numbers as text, a final newline, and
 # NumPy arrays that json_value lets through.
 _JSON_OPTIONS = (
-    orjson.OPT_INDENT_2
-    | orjson.OPT_NON_STR_KEYS
-    | orjson.OPT_APPEND_NEWLINE
-    | orjson.OPT_SERIALIZE_NUMPY
+    meteorjson.OPT_INDENT_2
+    | meteorjson.OPT_NON_STR_KEYS
+    | meteorjson.OPT_APPEND_NEWLINE
+    | meteorjson.OPT_SERIALIZE_NUMPY
 )
-# Native number types that orjson writes as the same value, much faster than
-# NumPy text. orjson writes float16 with float32 digits, and booleans as JSON.
-_ORJSON_NUMBERS = frozenset(
+# Native number types that meteorjson writes as the same value, much faster than
+# NumPy text. meteorjson writes float16 with float32 digits, and booleans as JSON.
+_METEORJSON_NUMBERS = frozenset(
     np.dtype(name)
     for name in (
         "float64",
@@ -43,8 +43,8 @@ _ORJSON_NUMBERS = frozenset(
         "uint8",
     )
 )
-# The native types that orjson writes as JSON lists of their values.
-_JSON_NUMBERS = _ORJSON_NUMBERS | {np.dtype("float16"), np.dtype("bool")}
+# The native types that meteorjson writes as JSON lists of their values.
+_JSON_NUMBERS = _METEORJSON_NUMBERS | {np.dtype("float16"), np.dtype("bool")}
 
 
 def export_table(series: dict[str, np.ndarray], fmt: str) -> bytes:
@@ -133,13 +133,13 @@ class _TableExport:
             return text
         columns = [_TableExport.json_column(values) for values in series.values()]
         rows = [dict(zip(series, cells, strict=True)) for cells in zip(*columns)]
-        return orjson.dumps(rows, option=_JSON_OPTIONS)
+        return meteorjson.dumps(rows, option=_JSON_OPTIONS)
 
     @staticmethod
     def number_json(series: dict[str, np.ndarray]) -> bytes | None:
         """Return a table of number columns as JSON rows, or None.
 
-        The bytes are those that orjson writes for a list of row objects, but
+        The bytes are those that meteorjson writes for a list of row objects, but
         the text is built from the text of each column: an object for each
         row costs more than the rest of the work. A table with other columns
         gives None.
@@ -160,7 +160,7 @@ class _TableExport:
         for index, (name, cells) in enumerate(zip(series, columns, strict=True)):
             start = "  {\n    " if index == 0 else ",\n    "
             parts[2 * index :: width] = [
-                start + orjson.dumps(name).decode() + ": "
+                start + meteorjson.dumps(name).decode() + ": "
             ] * rows
             parts[2 * index + 1 :: width] = cells[:rows]
         parts[width - 1 :: width] = [cell + "\n  },\n" for cell in columns[-1][:rows]]
@@ -176,22 +176,22 @@ class _TableExport:
         stays null; an infinity becomes its text.
         """
         if values.dtype.kind != "f":
-            return _TableExport.orjson_cells(values)
-        cells = _TableExport.orjson_cells(shortest(values))
+            return _TableExport.meteorjson_cells(values)
+        cells = _TableExport.meteorjson_cells(shortest(values))
         for index in np.flatnonzero(np.isinf(values)).tolist():
             cells[index] = '"Infinity"' if values[index] > 0 else '"-Infinity"'
         return cells
 
     @staticmethod
-    def orjson_cells(values: np.ndarray) -> list[str]:
-        """Return the orjson text of each value of a 1-D number array.
+    def meteorjson_cells(values: np.ndarray) -> list[str]:
+        """Return the meteorjson text of each value of a 1-D number array.
 
-        orjson writes NaN and the infinities as null.
+        meteorjson writes NaN and the infinities as null.
         """
         if not len(values):
             return []
-        text = orjson.dumps(
-            np.ascontiguousarray(values), option=orjson.OPT_SERIALIZE_NUMPY
+        text = meteorjson.dumps(
+            np.ascontiguousarray(values), option=meteorjson.OPT_SERIALIZE_NUMPY
         )
         return text[1:-1].decode().split(",")
 
@@ -214,9 +214,9 @@ class _TableExport:
         1e-5 for 1e-05, but it reads back as the same value. NaN and the
         infinities are spelled as pandas spells them.
         """
-        if values.dtype not in _ORJSON_NUMBERS:
+        if values.dtype not in _METEORJSON_NUMBERS:
             return list(values.astype(str))
-        cells = _TableExport.orjson_cells(values)
+        cells = _TableExport.meteorjson_cells(values)
         for index in np.flatnonzero(~np.isfinite(values)).tolist():
             cells[index] = str(values[index])
         return cells
@@ -230,15 +230,15 @@ class _TableExport:
         ``{"base64": ...}``. Text is UTF-8.
         """
         value = _TableExport.json_value(data, "NaN")
-        return orjson.dumps(value, option=_JSON_OPTIONS)
+        return meteorjson.dumps(value, option=_JSON_OPTIONS)
 
     @staticmethod
     def json_array(values: np.ndarray) -> np.ndarray | None:
-        """Return an array that orjson writes as the list of its values, or None.
+        """Return an array that meteorjson writes as the list of its values, or None.
 
-        orjson writes an array much faster than the list of its values. A
+        meteorjson writes an array much faster than the list of its values. A
         narrow float becomes the float64 values of its shortest digits, as
-        orjson spells float32 numbers in another style than float64. An
+        meteorjson spells float32 numbers in another style than float64. An
         array with NaN or an infinity gives None, as it needs their spelling.
         """
         if values.ndim == 0 or values.dtype not in _JSON_NUMBERS:
